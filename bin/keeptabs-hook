@@ -65,20 +65,31 @@ if [[ "$state" == tool-failure ]]; then
   [[ "$interrupt" == true ]] && state="done"
 fi
 
+# A report the owner has not seen carries unseen_report in the state file. It survives the
+# running state a notice turn or its tools write, because a task notification looks like a
+# prompt on UserPromptSubmit and cannot be told from one the owner typed. Only a write of idle
+# (the owner looked) clears it.
+old_unseen="$(jq -r '.unseen_report // false' "$file" 2>/dev/null)"
+[[ "$old_unseen" == true ]] || old_unseen=false
+
 # The orchestrator ends a turn with "Working." while its background tasks run, and that is
-# not done. Claude lists only running or pending tasks, so a finished task never counts.
-# Staying running here keeps the same-state exit below from touching the clock, and keeps the
-# focus rule below from turning it idle. A later Stop with a real report writes done.
+# not done unless an earlier report is still unseen. Claude lists only running or pending
+# tasks, so a finished task never counts. The state file gets background=true so
+# keeptabs-status does not read Claude's idle status as an interrupt; any other write drops it.
+background=false
+hold_done=false
 if [[ "$state" == "done" && "$event" == Stop && "$agent" == claude ]]; then
-  [[ "$(jq -r '
+  if [[ "$(jq -r '
     if ((.last_assistant_message | type) == "string"
       and (.last_assistant_message | gsub("^\\s+|\\s+$"; "") | . == "Working." or . == "Waiting.")
       and (.background_tasks | type) == "array" and (.background_tasks | length) > 0)
-    then "yes" else "no" end' <<<"$input" 2>/dev/null)" == yes ]] && state=running
+    then "yes" else "no" end' <<<"$input" 2>/dev/null)" == yes ]]; then
+    if [[ "$old_unseen" == true ]]; then hold_done=true; else state=running background=true; fi
+  fi
 fi
 
 # A new prompt always restarts the clock, even when the session already looked busy.
-if [[ "$event" != UserPromptSubmit && "$(jq -r .state "$file" 2>/dev/null)" == "$state" ]]; then
+if [[ "$event" != UserPromptSubmit && "$(jq -r '[.state, (.background // false)] | join(" ")' "$file" 2>/dev/null)" == "$state $background" ]]; then
   exit 0
 fi
 
@@ -103,8 +114,19 @@ nvim="$(env_of NVIM)"
 if [[ "$state" == "done" && -r "$lib" ]]; then
   # shellcheck source=/dev/null
   source "$lib"
-  session_focused "$pid" "$tmux_socket" "$tmux_pane" "$nvim" && state=idle
+  if session_focused "$pid" "$tmux_socket" "$tmux_pane" "$nvim"; then
+    if [[ "$hold_done" == true ]]; then
+      state=running background=true old_unseen=false
+    else
+      state=idle
+    fi
+  fi
 fi
+
+# A real report that stays done is unseen. Idle means seen. Other writes keep the old mark.
+unseen=$old_unseen
+[[ "$state" == idle ]] && unseen=false
+[[ "$state" == "done" && "$event" == Stop && "$hold_done" == false ]] && unseen=true
 
 old="$(cat "$file" 2>/dev/null)"
 transcript="$(jq -r '.transcript_path // empty' <<<"$input")"
@@ -113,11 +135,13 @@ transcript="$(jq -r '.transcript_path // empty' <<<"$input")"
 jq -n --arg id "$id" --arg agent "$agent" --arg state "$state" --argjson pid "${pid:-0}" \
   --arg comm "$comm" --arg title "$(title_of "$transcript")" --arg transcript "$transcript" \
   --arg tmux "$tmux_socket" --arg pane "$tmux_pane" --arg nvim "$nvim" \
-  --argjson input "$input" --argjson old "${old:-null}" \
-  '{id: $id, agent: $agent, state: $state, since: now | floor, pid: $pid, comm: $comm,
+  --argjson background "$background" --argjson unseen "$unseen" --argjson input "$input" --argjson old "${old:-null}" \
+  '{id: $id, agent: $agent, state: $state, since: (if $background and $old.state == "running" then $old.since else now | floor end), pid: $pid, comm: $comm,
     title: (if $title == "" then $old.title else $title end),
     cwd: ($ENV.CLAUDE_PROJECT_DIR // $input.cwd // $old.cwd), transcript: $transcript,
-    tmux_socket: $tmux, tmux_pane: $pane, nvim: $nvim}' \
+    tmux_socket: $tmux, tmux_pane: $pane, nvim: $nvim}
+    + (if $background then {background: true} else {} end)
+    + (if $unseen then {unseen_report: true} else {} end)' \
   >"$file.tmp" && mv "$file.tmp" "$file"
 push_tmux "$tmux_socket"
 wake_waybar
