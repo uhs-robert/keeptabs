@@ -33,7 +33,7 @@ exec {lock_fd}>"$MARKS/watcher.lock"
 source "$LIB"
 load_config
 
-ids=() pids=() states=() sinces=() names=() titles=() agents=() sockets=() panes=() nvims=()
+ids=() pids=() states=() sinces=() names=() titles=() agents=() sockets=() panes=() nvims=() backgrounds=()
 declare -A prev_states=()
 finished_seq=0
 finished_until=0
@@ -43,16 +43,16 @@ first_load=1
 
 load() {
   : >"$STAMP"
-  ids=() pids=() states=() sinces=() names=() titles=() agents=() sockets=() panes=() nvims=()
+  ids=() pids=() states=() sinces=() names=() titles=() agents=() sockets=() panes=() nvims=() backgrounds=()
   compgen -G "$DIR/*.json" >/dev/null || return 0
-  local id pid state since cwd title agent comm socket pane nvim live
-  while IFS=$'\x1f' read -r id pid state since cwd title agent comm socket pane nvim; do
+  local id pid state since cwd title agent comm socket pane nvim background live
+  while IFS=$'\x1f' read -r id pid state since cwd title agent comm socket pane nvim background; do
     live=""
     read -r live 2>/dev/null <"/proc/$pid/comm"
     [[ "$live" == "${comm:-claude}" ]] || continue
     ids+=("$id") pids+=("$pid") states+=("$state") sinces+=("$since") names+=("${cwd##*/}")
-    titles+=("$title") agents+=("${agent:-claude}") sockets+=("$socket") panes+=("$pane") nvims+=("$nvim")
-  done < <(jq -r '[.id, .pid, .state, .since, .cwd, .title, .agent, .comm, .tmux_socket, .tmux_pane, .nvim]
+    titles+=("$title") agents+=("${agent:-claude}") sockets+=("$socket") panes+=("$pane") nvims+=("$nvim") backgrounds+=("$background")
+  done < <(jq -r '[.id, .pid, .state, .since, .cwd, .title, .agent, .comm, .tmux_socket, .tmux_pane, .nvim, .background]
     | map(. // "" | tostring) | join("\u001f")' "$DIR"/*.json 2>/dev/null)
 }
 
@@ -91,10 +91,12 @@ detect_finished() {
 }
 
 # Claude records its own busy/waiting/idle status; idle while we still show busy means interrupted.
+# A session the hook marked background (a Working. Stop) is idle by design, so it is skipped.
 watch_interrupts() {
   local i file seen content status at
   for i in "${!ids[@]}"; do
     [[ "${states[i]}" == running && "${agents[i]}" == claude ]] || continue
+    [[ "${backgrounds[i]}" == true ]] && continue
     file="$CLAUDE_SESSIONS/${pids[i]}.json"
     seen="$MARKS/seen-${ids[i]}"
     [[ -f "$file" ]] || continue
