@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # keeptabs: record an agent session's state and location for keeptabs-pick, keeptabs-status, and tmux.
-# Usage: keeptabs-hook <idle|running|waiting|done|tool-failure|end> [agent]
+# Usage: keeptabs-hook <idle|running|waiting|done|seen|tool-failure|end> [agent]
 
 state="$1"
 agent="${2:-claude}"
@@ -11,8 +11,8 @@ lib="$ROOT/share/keeptabs/lib.sh"
 mkdir -p "$dir"
 
 input="$(cat)"
-IFS=$'\x1f' read -r id event interrupt agent_id < <(jq -r \
-  '[.session_id, .hook_event_name, .is_interrupt, .agent_id] | map(. // "" | tostring) | join("\u001f")' <<<"$input")
+IFS=$'\x1f' read -r id event interrupt agent_id source < <(jq -r \
+  '[.session_id, .hook_event_name, .is_interrupt, .agent_id, .source] | map(. // "" | tostring) | join("\u001f")' <<<"$input")
 [[ -z "$id" ]] && exit 0
 # Subagent tool hooks carry the parent's session_id; letting them write would overwrite
 # the parent's waiting with running while it sits on a question.
@@ -65,33 +65,71 @@ if [[ "$state" == tool-failure ]]; then
   [[ "$interrupt" == true ]] && state="done"
 fi
 
-# A report the owner has not seen carries unseen_report in the state file. It survives the
-# running state a notice turn or its tools write, because a task notification looks like a
-# prompt on UserPromptSubmit and cannot be told from one the owner typed. Only a write of idle
-# (the owner looked) clears it.
-old_unseen="$(jq -r '.unseen_report // false' "$file" 2>/dev/null)"
-[[ "$old_unseen" == true ]] || old_unseen=false
+# Fields the state file carries beyond state: unseen_report (a report the owner has not
+# looked at), working (background work was in flight at the last Working. Stop) and
+# background (that work is shells or monitors only, see below).
+old="$(cat "$file" 2>/dev/null)"
+IFS=' ' read -r old_state old_background old_working old_unseen < <(jq -r \
+  '[.state // "none", (.background // false), (.working // false), (.unseen_report // false)] | join(" ")' <<<"${old:-null}" 2>/dev/null)
+background=false working=false keep_since=false hold_done=false looked=false
 
-# The orchestrator ends a turn with "Working." while its background tasks run, and that is
-# not done unless an earlier report is still unseen. Claude lists only running or pending
-# tasks, so a finished task never counts. The state file gets background=true so
-# keeptabs-status does not read Claude's idle status as an interrupt; any other write drops it.
-background=false
-hold_done=false
+# `seen` is written when the owner looks at the session. A report held done while background
+# work runs becomes running; a running session only loses its unseen mark; a plain done
+# becomes idle. The caller has already checked focus.
+# An idle write with no hook event comes from keeptabs-pick or keeptabs-status, so it also
+# means the owner looked.
+[[ "$state" == idle && -z "$event" ]] && state=seen
+if [[ "$state" == seen ]]; then
+  looked=true
+  case "$old_state:$old_working:$old_unseen" in
+  done:true:*) state=running background=$old_background working=true ;;
+  done:*) state=idle ;;
+  running:*:true) state=running background=$old_background working=$old_working keep_since=true ;;
+  *) exit 0 ;;
+  esac
+fi
+
+# The orchestrator ends a turn with "Working." while its background tasks run. That is not
+# done, unless an earlier report is still unseen. Claude lists only running or pending tasks,
+# so a finished task never counts. Claude reports itself busy while an agent or workflow
+# runs, but its status file goes idle with only shells or monitors, and keeptabs-status would
+# read that as an interrupt. `background` marks that case so the watcher skips the session.
 if [[ "$state" == "done" && "$event" == Stop && "$agent" == claude ]]; then
-  if [[ "$(jq -r '
+  stop_kind="$(jq -r '
     if ((.last_assistant_message | type) == "string"
       and (.last_assistant_message | gsub("^\\s+|\\s+$"; "") | . == "Working." or . == "Waiting.")
       and (.background_tasks | type) == "array" and (.background_tasks | length) > 0)
-    then "yes" else "no" end' <<<"$input" 2>/dev/null)" == yes ]]; then
-    if [[ "$old_unseen" == true ]]; then hold_done=true; else state=running background=true; fi
+    then (if all(.background_tasks[]; .type == "shell" or .type == "monitor") then "shells" else "agents" end)
+    else "none" end' <<<"$input" 2>/dev/null)"
+  if [[ "$stop_kind" != none && "${stop_kind:-none}" != "" ]]; then
+    working=true
+    [[ "$stop_kind" == shells ]] && background=true
+    if [[ "$old_unseen" == true ]]; then
+      hold_done=true background=false
+    else
+      state=running keep_since=true
+    fi
   fi
 fi
+[[ "$hold_done" == true && "$stop_kind" == shells ]] && background=true
 
-# A new prompt always restarts the clock, even when the session already looked busy.
-if [[ "$event" != UserPromptSubmit && "$(jq -r '[.state, (.background // false)] | join(" ")' "$file" 2>/dev/null)" == "$state $background" ]]; then
-  exit 0
-fi
+# An unseen report stays marked through the running writes of a notice turn. A task
+# notification looks like a prompt on UserPromptSubmit, so that event cannot clear the mark.
+# Only a write of idle clears it, except the one compaction writes on SessionStart.
+mark_for() {
+  [[ "$looked" == true ]] && {
+    echo false
+    return
+  }
+  case "$1" in
+  idle) [[ "$event" == SessionStart && "$source" == compact ]] && echo "$old_unseen" || echo false ;;
+  done) [[ ("$event" == Stop || "$event" == StopFailure) && "$hold_done" == false ]] && echo true || echo "$old_unseen" ;;
+  *) echo "$old_unseen" ;;
+  esac
+}
+[[ "$old_unseen" == true ]] || old_unseen=false
+unseen="$(mark_for "$state")"
+[[ "$old_state" == "$state" && "$old_background" == "$background" && "$old_working" == "$working" && "$old_unseen" == "$unseen" && "$event" != UserPromptSubmit ]] && exit 0
 
 pid="${AGENT_PID:-}"
 [[ -z "$pid" && "$agent" == claude ]] && pid="${CLAUDE_PID:-}"
@@ -116,31 +154,26 @@ if [[ "$state" == "done" && -r "$lib" ]]; then
   source "$lib"
   if session_focused "$pid" "$tmux_socket" "$tmux_pane" "$nvim"; then
     if [[ "$hold_done" == true ]]; then
-      state=running background=true old_unseen=false
+      state=running unseen=false
     else
-      state=idle
+      state=idle unseen=false
     fi
   fi
 fi
 
-# A real report that stays done is unseen. Idle means seen. Other writes keep the old mark.
-unseen=$old_unseen
-[[ "$state" == idle ]] && unseen=false
-[[ "$state" == "done" && "$event" == Stop && "$hold_done" == false ]] && unseen=true
-
-old="$(cat "$file" 2>/dev/null)"
 transcript="$(jq -r '.transcript_path // empty' <<<"$input")"
 [[ -z "$transcript" ]] && transcript="$(jq -r '.transcript // empty' <<<"${old:-null}")"
 
 jq -n --arg id "$id" --arg agent "$agent" --arg state "$state" --argjson pid "${pid:-0}" \
   --arg comm "$comm" --arg title "$(title_of "$transcript")" --arg transcript "$transcript" \
   --arg tmux "$tmux_socket" --arg pane "$tmux_pane" --arg nvim "$nvim" \
-  --argjson background "$background" --argjson unseen "$unseen" --argjson input "$input" --argjson old "${old:-null}" \
-  '{id: $id, agent: $agent, state: $state, since: (if $background and $old.state == "running" then $old.since else now | floor end), pid: $pid, comm: $comm,
+  --argjson background "$background" --argjson working "$working" --argjson keep_since "$keep_since" --argjson unseen "$unseen" --argjson input "$input" --argjson old "${old:-null}" \
+  '{id: $id, agent: $agent, state: $state, since: (if $keep_since and $old.state == "running" then $old.since else now | floor end), pid: $pid, comm: $comm,
     title: (if $title == "" then $old.title else $title end),
     cwd: ($ENV.CLAUDE_PROJECT_DIR // $input.cwd // $old.cwd), transcript: $transcript,
     tmux_socket: $tmux, tmux_pane: $pane, nvim: $nvim}
     + (if $background then {background: true} else {} end)
+    + (if $working then {working: true} else {} end)
     + (if $unseen then {unseen_report: true} else {} end)' \
   >"$file.tmp" && mv "$file.tmp" "$file"
 push_tmux "$tmux_socket"

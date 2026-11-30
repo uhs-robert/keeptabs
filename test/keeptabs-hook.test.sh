@@ -60,6 +60,8 @@ hook() { AGENT_PID=$agent_pid "$root/bin/keeptabs-hook" "$1" <<<"$2"; }
 summary() { jq -r '"\(.state) \(.since) \(.background // false)"' "$state_file"; }
 # Claude's own status file: idle, stamped far in the future so it is newer than any since.
 printf '{"status":"idle","statusUpdatedAt":99999999999999}' >"$HOME/.claude/sessions/$agent_pid.json"
+claude_idle() { printf '{"status":"idle","statusUpdatedAt":99999999999999}' >"$HOME/.claude/sessions/$agent_pid.json"; }
+claude_gone() { rm -f "$HOME/.claude/sessions/$agent_pid.json"; }
 tick() {
   rm -f "$XDG_RUNTIME_DIR/keeptabs-status/seen-s1"
   "$root/bin/keeptabs-status" --once >/dev/null
@@ -97,13 +99,15 @@ hook running '{"session_id":"s1","hook_event_name":"UserPromptSubmit"}'
 hook running '{"session_id":"s1","hook_event_name":"PostToolUse"}'
 check "a notice turn with tools keeps the mark while running" "running true" "$(jq -r '"\(.state) \(.unseen_report // false)"' "$state_file")"
 hook done "$working"
-check "Working. after an unseen report stays done" "done true false" "$(jq -r '"\(.state) \(.unseen_report // false) \(.background // false)"' "$state_file")"
+check "Working. after an unseen report stays done" "done true true" "$(jq -r '"\(.state) \(.unseen_report // false) \(.background // false)"' "$state_file")"
 hook done "$working"
 check "a repeated Working. leaves it done" "done true" "$(jq -r '"\(.state) \(.unseen_report // false)"' "$state_file")"
 
-# Seen through the idle path, then Working. is running.
-hook idle '{"session_id":"s1","hook_event_name":"SessionStart"}'
-check "idle clears the mark" "idle false" "$(jq -r '"\(.state) \(.unseen_report // false)"' "$state_file")"
+# Seen through the idle path (pick, status), then Working. is running.
+hook idle '{"session_id":"s1"}'
+check "an event-less idle write (pick, status) on a held session shows running" "running false" "$(jq -r '"\(.state) \(.unseen_report // false)"' "$state_file")"
+hook done '{"session_id":"s1","hook_event_name":"Stop","last_assistant_message":"Report."}'
+hook idle '{"session_id":"s1"}'
 hook running '{"session_id":"s1","hook_event_name":"PostToolUse"}'
 hook done "$working"
 check "Working. after a seen report is running" "running false" "$(jq -r '"\(.state) \(.unseen_report // false)"' "$state_file")"
@@ -123,5 +127,76 @@ hook running '{"session_id":"s1","hook_event_name":"PostToolUse"}'
 hook done "$working"
 check "Working. on a focused session with an unseen report is running" "running false" "$(jq -r '"\(.state) \(.unseen_report // false)"' "$state_file")"
 printf '#!/bin/sh\necho {}\n' >"$XDG_RUNTIME_DIR/bin/hyprctl"
+
+fields() { jq -r '"\(.state) unseen=\(.unseen_report // false) bg=\(.background // false) working=\(.working // false)"' "$state_file"; }
+focus() { printf '#!/bin/sh\necho "{\\"pid\\": %s}"\n' "$agent_pid" >"$XDG_RUNTIME_DIR/bin/hyprctl"; }
+unfocus() { printf '#!/bin/sh\necho {}\n' >"$XDG_RUNTIME_DIR/bin/hyprctl"; }
+agent_task='{"id":"a1","type":"subagent","status":"running","description":"d"}'
+agent_working="{$stop,\"last_assistant_message\":\"Working.\",\"background_tasks\":[$agent_task]}"
+prompt='{"session_id":"s1","hook_event_name":"UserPromptSubmit"}'
+tool='{"session_id":"s1","hook_event_name":"PostToolUse"}'
+
+claude_gone
+
+# Claude stays busy while an agent runs, so only shells and monitors get the watcher guard.
+rm -f "$state_file"
+hook running "$prompt"
+hook done "$agent_working"
+check "Working. with an agent task sets no watcher guard" "running unseen=false bg=false working=true" "$(fields)"
+claude_idle
+tick
+claude_gone
+check "watcher still ends an interrupted agent session" "done" "$(jq -r .state "$state_file")"
+
+# Looking at the window during a notice turn clears the mark, and the later Working. is running.
+rm -f "$state_file"
+hook running "$prompt"
+hook done "$report"
+hook running "$tool"
+focus
+tick
+check "focus while running clears the unseen mark" "running unseen=false bg=false working=false" "$(fields)"
+unfocus
+hook done "$working"
+check "Working. after the look is running" "running unseen=false bg=true working=true" "$(fields)"
+
+# Opening a held done session while work runs shows running at once.
+rm -f "$state_file"
+hook running "$prompt"
+hook done "$report"
+hook running "$tool"
+hook done "$agent_working"
+check "a held Working. stays done and records the work" "done unseen=true bg=false working=true" "$(fields)"
+focus
+tick
+check "opening a held session shows running" "running unseen=false bg=false working=true" "$(fields)"
+unfocus
+
+# A done session with no work in flight drops to idle when opened.
+rm -f "$state_file"
+hook running "$prompt"
+hook done "$report"
+focus
+tick
+check "opening a plain done session shows idle" "idle unseen=false bg=false working=false" "$(fields)"
+unfocus
+
+# Compaction writes SessionStart idle; it must not hide an unseen report.
+rm -f "$state_file"
+hook done "$report"
+hook idle '{"session_id":"s1","hook_event_name":"SessionStart","source":"compact"}'
+check "SessionStart compact keeps the mark" "idle unseen=true bg=false working=false" "$(fields)"
+hook idle '{"session_id":"s1","hook_event_name":"SessionStart","source":"startup"}'
+check "SessionStart startup clears the mark" "idle unseen=false bg=false working=false" "$(fields)"
+
+# The watcher can write done before the Stop hook does; the report is still unseen.
+rm -f "$state_file"
+hook running "$prompt"
+hook done '{"session_id":"s1"}'
+hook done "$report"
+check "a Stop after the watcher's done still marks the report" "done unseen=true bg=false working=false" "$(fields)"
+rm -f "$state_file"
+hook done "{\"session_id\":\"s1\",\"hook_event_name\":\"StopFailure\"}"
+check "StopFailure marks the error unseen" "done unseen=true bg=false working=false" "$(fields)"
 
 exit $((fails > 0))
