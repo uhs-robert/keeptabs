@@ -65,6 +65,18 @@ if [[ "$state" == tool-failure ]]; then
   [[ "$interrupt" == true ]] && state="done"
 fi
 
+# The orchestrator ends a turn with "Working." while its background tasks run, and that is
+# not done. Claude lists only running or pending tasks, so a finished task never counts.
+# Staying running here keeps the same-state exit below from touching the clock, and keeps the
+# focus rule below from turning it idle. A later Stop with a real report writes done.
+if [[ "$state" == "done" && "$event" == Stop && "$agent" == claude ]]; then
+  [[ "$(jq -r '
+    if ((.last_assistant_message | type) == "string"
+      and (.last_assistant_message | gsub("^\\s+|\\s+$"; "") | . == "Working." or . == "Waiting.")
+      and (.background_tasks | type) == "array" and (.background_tasks | length) > 0)
+    then "yes" else "no" end' <<<"$input" 2>/dev/null)" == yes ]] && state=running
+fi
+
 # A new prompt always restarts the clock, even when the session already looked busy.
 if [[ "$event" != UserPromptSubmit && "$(jq -r .state "$file" 2>/dev/null)" == "$state" ]]; then
   exit 0
