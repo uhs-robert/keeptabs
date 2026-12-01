@@ -13,12 +13,14 @@ ROOT="${ROOT%/bin/*}"
 source "$ROOT/share/keeptabs/lib.sh"
 
 sessions() {
-  local f pid comm
+  local f id pid comm
   for f in "$DIR"/*.json; do
     [[ -e "$f" ]] || continue
     IFS=$'\x1f' read -r pid comm < <(jq -r '[.pid, .comm // "claude"] | map(tostring) | join("\u001f")' "$f")
     if [[ "$(cat "/proc/$pid/comm" 2>/dev/null)" != "$comm" ]]; then
-      rm -f "$f"
+      # The hook re-checks under its lock, so a session resumed since the read survives.
+      id="${f##*/}"
+      jq -nc --arg id "${id%.json}" '{session_id: $id}' | "$ROOT/bin/keeptabs-hook" drop >/dev/null 2>&1 || true
       continue
     fi
     cat "$f"

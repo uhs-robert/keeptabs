@@ -2,7 +2,11 @@
 # Feed sample hook payloads to keeptabs-hook against a temp state dir.
 # Nothing here may reach the owner's own tmux, nvim, kitty or Hyprland.
 unset TMUX TMUX_PANE NVIM NVIM_LISTEN_ADDRESS KITTY_LISTEN_ON KITTY_PID KITTY_WINDOW_ID KITTY_PUBLIC_KEY \
-  HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY DISPLAY
+  HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY DISPLAY CLAUDE_PID CLAUDE_PROJECT_DIR KEEPTABS_CONFIG \
+  XDG_CONFIG_HOME KT_CLAUDE_WINDOW KT_COLOR AGENT_PID
+# Every variable the hook or lib.sh reads to find a pid, pane, socket or config is gone, and so is
+# every CLAUDE_CODE_* one.
+while IFS= read -r leaked; do unset "$leaked"; done < <(compgen -v | grep -E '^(CLAUDE_CODE_|KT_|KITTY_)')
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export XDG_RUNTIME_DIR HOME
 XDG_RUNTIME_DIR="$(mktemp -d)"
@@ -12,10 +16,15 @@ mkdir -p "$HOME/.claude/sessions" "$XDG_RUNTIME_DIR/bin"
 # asserts one exact state whether or not the test runs inside a focused agent session.
 printf '#!/bin/sh\necho {}\n' >"$XDG_RUNTIME_DIR/bin/hyprctl"
 chmod +x "$XDG_RUNTIME_DIR/bin/hyprctl"
+# A tmux that records its calls and does nothing else, so no run reaches a real server.
+printf '#!/bin/sh\necho "$*" >>"$XDG_RUNTIME_DIR/tmux_calls"\n' >"$XDG_RUNTIME_DIR/bin/tmux"
+chmod +x "$XDG_RUNTIME_DIR/bin/tmux"
 PATH="$XDG_RUNTIME_DIR/bin:$PATH"
 # No TMUX or NVIM in its environment, so the hook has no pane or buffer to ask about.
 env -u TMUX -u TMUX_PANE -u NVIM sleep 600 &
 agent_pid=$!
+# Every hook, pick and drop call finds this process, never the one that runs the test.
+export AGENT_PID=$agent_pid
 trap 'kill $agent_pid 2>/dev/null; rm -rf "$XDG_RUNTIME_DIR"' EXIT
 state_file="$XDG_RUNTIME_DIR/keeptabs/s1.json"
 fails=0
@@ -587,6 +596,128 @@ await reached finished
 check "a Working. Stop is recorded with a hung focus helper" "running unseen=false bg=true working=true" "$(fields_or_none)"
 release
 wait "$working_stop"
+
+# The watcher's done (no event) applies only to a running record without background. Anything
+# newer than its snapshot stays.
+guard_case() { # <label> <want> <set up commands run as a function body>
+  reset
+  hook running "$prompt"
+  "$3"
+  hook done "$look"
+  check "watcher done: $1" "$2" "$(fields_or_none)"
+}
+to_waiting() { hook waiting '{"session_id":"s1","hook_event_name":"Notification"}'; }
+to_working_stop() { hook done "$working"; }
+to_idle_stop() { hook done "{$stop,\"last_assistant_message\":\"Idle.\",\"background_tasks\":[]}"; }
+to_report() { hook done "$report"; }
+to_agent_working() { hook done "$agent_working"; }
+to_nothing() { :; }
+guard_case "over waiting" "waiting unseen=false bg=false working=false" to_waiting
+guard_case "over a Working. Stop with shells" "running unseen=false bg=true working=true" to_working_stop
+guard_case "over an Idle. Stop" "idle unseen=false bg=false working=false" to_idle_stop
+guard_case "over an unseen report" "done unseen=true bg=false working=false" to_report
+guard_case "an interrupted turn still ends done" "done unseen=false bg=false working=false" to_nothing
+guard_case "an interrupted agent turn still ends done" "done unseen=false bg=false working=false" to_agent_working
+
+# The record changes after the watcher decided and before it holds the lock.
+reset
+hook running "$prompt"
+start_hook paused_locker done "$look" &
+late_watcher=$!
+await reached
+to_waiting
+release
+wait "$late_watcher"
+check "watcher done decided on running is void once the record is waiting" "waiting unseen=false bg=false working=false" "$(fields_or_none)"
+
+# A refused watcher done does not ask the focus helper.
+reset
+hook running "$prompt"
+to_waiting
+shim_hook paused_focus_check done "$look"
+check "a refused watcher done skips the focus check" none "$([[ -e "$GATE/reached" ]] && echo reached || echo none)"
+check "a refused watcher done leaves the record" "waiting unseen=false bg=false working=false" "$(fields_or_none)"
+
+# drop: keeptabs-pick asks the hook to delete a record it read as dead.
+env -u TMUX sleep 600 &
+dead_pid=$!
+kill "$dead_pid"
+wait "$dead_pid" 2>/dev/null
+dead_record() { jq -nc --argjson pid "$dead_pid" '{id: "s1", state: "running", pid: $pid, comm: "sleep"}' >"$state_file"; }
+live_record() { jq -nc --argjson pid "$agent_pid" '{id: "s1", state: "running", pid: $pid, comm: "sleep"}' >"$state_file"; }
+drop_hook() { AGENT_PID=$agent_pid "$root/bin/keeptabs-hook" drop <<<"$look"; }
+dropped() { [[ -e "$state_file" ]] && echo kept || echo gone; }
+
+reset
+dead_record
+drop_hook
+check "drop deletes a dead session" gone "$(dropped)"
+# The record names a real socket, so a push or a wake left in drop would call tmux and write
+# the wake fifo.
+reset
+: >"$XDG_RUNTIME_DIR/tmux_calls"
+drop_socket="$XDG_RUNTIME_DIR/drop-tmux-socket"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$drop_socket"
+mkfifo "$status_dir/wake-drop"
+exec 7<>"$status_dir/wake-drop"
+jq -nc --argjson pid "$dead_pid" --arg socket "$drop_socket" '{id: "s1", state: "running", pid: $pid, comm: "sleep", tmux_socket: $socket, tmux_pane: "%1"}' >"$state_file"
+: >"$state_file.tmp.123"
+drop_hook
+woken=none
+read -r -t 0.2 -u 7 && woken=woken
+exec 7>&-
+rm -f "$status_dir/wake-drop"
+check "drop removes the state file only, calls no tmux, wakes no bar and keeps another writer's temp file" "gone 0 none $state_file.tmp.123" "$(dropped) $(wc -l <"$XDG_RUNTIME_DIR/tmux_calls") $woken $(temp_files)"
+reset
+live_record
+drop_hook
+check "drop keeps a live session" kept "$(dropped)"
+reset
+jq -nc --argjson pid "$agent_pid" '{id: "s1", state: "running", pid: $pid, comm: "claude"}' >"$state_file"
+drop_hook
+check "drop deletes a record whose pid now has another comm" gone "$(dropped)"
+reset
+jq -nc --argjson pid "$agent_pid" '{id: "s1", state: "running", pid: $pid}' >"$state_file"
+drop_hook
+check "drop uses claude when the record has no comm, as the picker does" gone "$(dropped)"
+reset
+printf '{"id":"s1","sta' >"$state_file"
+drop_hook
+check "drop keeps a record it cannot read, as the picker does" kept "$(dropped)"
+reset
+drop_hook
+check "drop with no record writes nothing" none "$(fields_or_none)"
+reset
+dead_record
+exec 8<>"$lock_file"
+"$real_flock" -w 1 8
+drop_hook
+exec 8>&-
+check "drop does nothing when the lock was not acquired" kept "$(dropped)"
+reset
+dead_record
+drop_hook
+hook running "$prompt"
+check "a session id still works after a drop" "running unseen=false bg=false working=false" "$(fields_or_none)"
+
+# The picker: a record read as dead and resumed before the hook locks survives.
+make_shim paused_picker_read jq <<<"if [ \"\$1\" = -r ] && mkdir \"\$GATE/once\" 2>/dev/null; then out=\$($real_jq \"\$@\"); pause; printf '%s\n' \"\$out\"; exit; fi; exec $real_jq \"\$@\""
+reset
+rmdir "$GATE/once" 2>/dev/null
+dead_record
+PATH="$shims/paused_picker_read:$PATH" "$root/bin/keeptabs-pick" --json >"$GATE/picked" 2>&1 &
+picker=$!
+await reached
+live_record
+release
+wait "$picker"
+rmdir "$GATE/once" 2>/dev/null
+check "the picker keeps a record that came back to life after its read" kept "$(dropped)"
+check "the picker skips it in this run, as before" 0 "$(jq length "$GATE/picked")"
+reset
+dead_record
+"$root/bin/keeptabs-pick" --json >"$GATE/picked" 2>&1
+check "the picker drops a dead session and lists none" "gone []" "$(dropped) $(jq -c . "$GATE/picked")"
 
 # A session id reaches no file outside the two directories and truncates nothing.
 reset
