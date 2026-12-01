@@ -202,10 +202,10 @@ gather_context() {
   tmux_pane="$(env_of TMUX_PANE)"
   nvim="$(env_of NVIM)"
 
-  # Checked for every done request, also one that decide turns into running: the old state
-  # under the lock can still hold it done.
+  # kitten and nvim can hang, so a Working. Stop does not ask. If the lock turns that Stop into
+  # a held done, it stays unseen until keeptabs-status finds it focused.
   focused=false
-  if [[ "$requested" == "done" && -r "$lib" ]]; then
+  if [[ "$state" == "done" && -r "$lib" ]]; then
     # shellcheck source=/dev/null
     source "$lib"
     session_focused "$pid" "$tmux_socket" "$tmux_pane" "$nvim" && focused=true
