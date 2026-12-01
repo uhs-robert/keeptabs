@@ -49,7 +49,7 @@ keeptabs shows which of your Claude Code and Codex sessions are busy, finished, 
 | nvim       | optional |                              |
 
 The hook locks each session through an empty `lock-<id>` file in `$XDG_RUNTIME_DIR/keeptabs-status/`, or in `/tmp/keeptabs-status/` if that variable is unset.
-If it does not get the lock within 1 second, it writes without it.
+If it does not get the lock within 1 second, it writes without it. `keeptabs-pick` removes a dead session's file through the hook, which does nothing without the lock, because a skipped removal costs nothing and a late one could delete a newer record.
 
 ## 🚀 Install
 

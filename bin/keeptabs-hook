@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # keeptabs: record an agent session's state and location for keeptabs-pick, keeptabs-status, and tmux.
-# Usage: keeptabs-hook <idle|running|waiting|done|seen|tool-failure|end> [agent]
+# Usage: keeptabs-hook <idle|running|waiting|done|seen|tool-failure|end|drop> [agent]
 
 requested="$1"
 agent="${2:-claude}"
@@ -88,6 +88,27 @@ if [[ "$requested" == end ]]; then
   exit 0
 fi
 
+# keeptabs-pick sends drop (no event) for a record it read as dead. The record may have been
+# rewritten since, so the check runs again under the lock, and nothing is deleted without it.
+if [[ "$requested" == drop ]]; then
+  [[ "$id" == */* ]] && exit 0
+  acquire_lock
+  [[ "$lock_unavailable" == true ]] && exit 0
+  dropped="" dropped_pid="" dropped_comm=""
+  IFS= read -rd '' dropped 2>/dev/null <"$file"
+  # Same reading and comm default as keeptabs-pick, so both call the same records dead.
+  IFS=$'\x1f' read -r dropped_pid dropped_comm < <(
+    exec 9>&-
+    exec jq -r '[.pid, .comm // "claude"] | map(tostring) | join("\u001f")' <<<"$dropped" 2>/dev/null
+  )
+  # Only the state file goes. The old picker removal pushed and woke nothing, a hung tmux
+  # server must not block the picker, and an unlocked writer may still need its temp file.
+  if [[ -n "$dropped" && "$(cat "/proc/$dropped_pid/comm" 2>/dev/null)" != "$dropped_comm" ]]; then
+    rm -f "$file" 2>/dev/null
+  fi
+  exit 0
+fi
+
 if [[ "$requested" == tool-failure ]]; then
   requested=running
   [[ "$interrupt" == true ]] && requested="done"
@@ -169,6 +190,9 @@ decide() {
   # keeptabs-status and keeptabs-pick send no event and act on a snapshot, so their write can
   # land after SessionEnd and must not bring the session back.
   [[ -z "$event" && -z "$old" ]] && return 1
+  # The watcher's done (no event) acts on a snapshot of a running turn. Anything newer than
+  # that snapshot stays. Background work is the watcher's own skip, so it stays too.
+  [[ "$state" == "done" && -z "$event" && ("$old_state" != running || "$old_background" == true) ]] && return 1
 
   # `seen` is written when the owner looks at the session. A done session becomes running
   # while background work runs, else idle; a running session only loses its unseen mark. The
