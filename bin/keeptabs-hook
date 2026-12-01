@@ -2,22 +2,41 @@
 # keeptabs: record an agent session's state and location for keeptabs-pick, keeptabs-status, and tmux.
 # Usage: keeptabs-hook <idle|running|waiting|done|seen|tool-failure|end> [agent]
 
-state="$1"
+requested="$1"
 agent="${2:-claude}"
 dir="${XDG_RUNTIME_DIR:-/tmp}/keeptabs"
 ROOT="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="${ROOT%/bin/*}"
 lib="$ROOT/share/keeptabs/lib.sh"
-mkdir -p "$dir"
+lock_dir="${XDG_RUNTIME_DIR:-/tmp}/keeptabs-status"
+LOCK_WAIT_SECONDS=1
+[[ -d "$dir" && -d "$lock_dir" ]] || mkdir -p "$dir" "$lock_dir" 2>/dev/null
 
 input="$(cat)"
-IFS=$'\x1f' read -r id event interrupt agent_id source < <(jq -r \
-  '[.session_id, .hook_event_name, .is_interrupt, .agent_id, .source] | map(. // "" | tostring) | join("\u001f")' <<<"$input")
+IFS=$'\x1f' read -r id event interrupt agent_id source input_transcript input_cwd < <(jq -r \
+  '[.session_id, .hook_event_name, .is_interrupt, .agent_id, .source, .transcript_path, .cwd] | map(. // "" | tostring) | join("\u001f")' <<<"$input")
 [[ -z "$id" ]] && exit 0
 # Subagent tool hooks carry the parent's session_id; letting them write would overwrite
 # the parent's waiting with running while it sits on a question.
 [[ -n "$agent_id" ]] && exit 0
 file="$dir/$id.json"
+temp_file="$file.tmp.$$"
+# Never unlinked: a waiter would keep the old inode while a newcomer locks a new file.
+lock_file="$lock_dir/lock-$id"
+lock_unavailable=false
+
+# Serialize read, decide and write for this session. Without a lock (timeout, no flock, no
+# lock file) the hook goes on unlocked, because a skipped write loses the event for good.
+# A child that inherits fd 9 and outlives this hook keeps the lock held, so slow work runs
+# outside the lock.
+acquire_lock() {
+  [[ "$lock_unavailable" == true ]] && return
+  # Opened read-write so that a surprising file at this path is never truncated.
+  { exec 9<>"$lock_file"; } 2>/dev/null && flock -w "$LOCK_WAIT_SECONDS" 9 2>/dev/null && return
+  release_lock
+  lock_unavailable=true
+}
+release_lock() { exec 9>&-; }
 
 # Wake the Waybar loops so they redraw now; a read-write open never blocks on a FIFO.
 wake_waybar() {
@@ -51,131 +70,197 @@ push_tmux() {
   tmux_push "$dir" "$1"
 }
 
-if [[ "$state" == end ]]; then
-  ended_socket=""
-  [[ "$(cat "$file" 2>/dev/null)" =~ \"tmux_socket\":\ *\"([^\"]*)\" ]] && ended_socket="${BASH_REMATCH[1]}"
-  rm -f "$file"
+if [[ "$requested" == end ]]; then
+  ended="" ended_socket=""
+  acquire_lock
+  IFS= read -rd '' ended 2>/dev/null <"$file"
+  [[ "$ended" =~ \"tmux_socket\":\ *\"([^\"]*)\" ]] && ended_socket="${BASH_REMATCH[1]}"
+  ended_files=("$file")
+  # A hook killed by SIGKILL leaves its temp file behind. The pid check spares the state file
+  # of an id that starts with this one.
+  for leftover in "$file".tmp.*; do
+    [[ "$leftover" =~ \.tmp\.[0-9]+$ ]] && ended_files+=("$leftover")
+  done
+  rm -f "${ended_files[@]}" 2>/dev/null
+  release_lock
   push_tmux "$ended_socket"
   wake_waybar
   exit 0
 fi
 
-if [[ "$state" == tool-failure ]]; then
-  state=running
-  [[ "$interrupt" == true ]] && state="done"
+if [[ "$requested" == tool-failure ]]; then
+  requested=running
+  [[ "$interrupt" == true ]] && requested="done"
 fi
-
-# Fields the state file carries beyond state: unseen_report (a report the owner has not
-# looked at), working (background work was in flight at the last Working. Stop) and
-# background (that work is shells or monitors only, see below).
-old="$(cat "$file" 2>/dev/null)"
-IFS=' ' read -r old_state old_background old_working old_unseen < <(jq -r \
-  '[.state // "none", (.background // false), (.working // false), (.unseen_report // false)] | join(" ")' <<<"${old:-null}" 2>/dev/null)
-background=false working=false keep_since=false hold_done=false looked=false
-
-# `seen` is written when the owner looks at the session. A report held done while background
-# work runs becomes running; a running session only loses its unseen mark; a plain done
-# becomes idle. The caller has already checked focus.
 # An idle write with no hook event comes from keeptabs-pick or keeptabs-status, so it also
 # means the owner looked.
-[[ "$state" == idle && -z "$event" ]] && state=seen
-if [[ "$state" == seen ]]; then
-  looked=true
-  case "$old_state:$old_working:$old_unseen" in
-  done:true:*) state=running background=$old_background working=true ;;
-  done:*) state=idle ;;
-  running:*:true) state=running background=$old_background working=$old_working keep_since=true ;;
-  *) exit 0 ;;
-  esac
-fi
+[[ "$requested" == idle && -z "$event" ]] && requested=seen
 
 # The orchestrator ends a turn with "Working." while its background tasks run. That is not
 # done, unless an earlier report is still unseen. Claude lists only running or pending tasks,
 # so a finished task never counts. Claude reports itself busy while an agent or workflow
 # runs, but its status file goes idle with only shells or monitors, and keeptabs-status would
 # read that as an interrupt. `background` marks that case so the watcher skips the session.
-if [[ "$state" == "done" && "$event" == Stop && "$agent" == claude ]]; then
+stop_kind=none
+if [[ "$requested" == "done" && "$event" == Stop && "$agent" == claude ]]; then
   stop_kind="$(jq -r '
     if ((.last_assistant_message | type) == "string"
       and (.last_assistant_message | gsub("^\\s+|\\s+$"; "") | . == "Working." or . == "Waiting.")
       and (.background_tasks | type) == "array" and (.background_tasks | length) > 0)
     then (if all(.background_tasks[]; .type == "shell" or .type == "monitor") then "shells" else "agents" end)
     else "none" end' <<<"$input" 2>/dev/null)"
-  if [[ "$stop_kind" != none && "${stop_kind:-none}" != "" ]]; then
-    working=true
-    [[ "$stop_kind" == shells ]] && background=true
-    if [[ "$old_unseen" == true ]]; then
-      hold_done=true background=false
-    else
-      state=running keep_since=true
-    fi
-  fi
 fi
-[[ "$hold_done" == true && "$stop_kind" == shells ]] && background=true
+
+# Set old to the state file's content and old_* to its fields. Fields the file carries beyond
+# state: unseen_report (a report the owner has not looked at), working (background work was in
+# flight at the last Working. Stop) and background (that work is shells or monitors only, see
+# above). A corrupt file counts as no file, so the next event repairs it.
+parsed_content="" old="" old_state=none old_background=false old_working=false old_unseen=false old_transcript=""
+read_old() {
+  local content=""
+  IFS= read -rd '' content 2>/dev/null <"$file"
+  [[ "$content" == "$parsed_content" ]] && return
+  parsed_content="$content"
+  old="$content" old_state=""
+  IFS=$'\x1f' read -r old_state old_background old_working old_unseen old_transcript < <(
+    exec 9>&- # a hook killed here must not leave its lock with jq
+    exec jq -rs 'if length == 1 and (.[0] | type) == "object" then .[0] else empty end
+      | [.state // "none", .background == true, .working == true, .unseen_report == true, .transcript // ""]
+      | map(tostring) | join("\u001f")' <<<"$content" 2>/dev/null
+  )
+  [[ -n "$old_state" ]] ||
+    old="" old_state=none old_background=false old_working=false old_unseen=false old_transcript=""
+}
 
 # An unseen report stays marked through the running writes of a notice turn. A task
 # notification looks like a prompt on UserPromptSubmit, so that event cannot clear the mark.
 # Only a write of idle clears it, except the one compaction writes on SessionStart.
-mark_for() {
-  [[ "$looked" == true ]] && {
-    echo false
-    return
-  }
-  case "$1" in
-  idle) [[ "$event" == SessionStart && "$source" == compact ]] && echo "$old_unseen" || echo false ;;
-  done) [[ ("$event" == Stop || "$event" == StopFailure) && "$hold_done" == false ]] && echo true || echo "$old_unseen" ;;
-  *) echo "$old_unseen" ;;
-  esac
+set_unseen() {
+  unseen=$old_unseen
+  if [[ "$looked" == true ]]; then
+    unseen=false
+  elif [[ "$state" == idle ]]; then
+    [[ "$event" == SessionStart && "$source" == compact ]] || unseen=false
+  elif [[ "$state" == "done" && ("$event" == Stop || "$event" == StopFailure) && "$hold_done" == false ]]; then
+    unseen=true
+  fi
 }
-[[ "$old_unseen" == true ]] || old_unseen=false
-unseen="$(mark_for "$state")"
-[[ "$old_state" == "$state" && "$old_background" == "$background" && "$old_working" == "$working" && "$old_unseen" == "$unseen" && "$event" != UserPromptSubmit ]] && exit 0
 
-pid="${AGENT_PID:-}"
-[[ -z "$pid" && "$agent" == claude ]] && pid="${CLAUDE_PID:-}"
-if [[ -z "$pid" ]]; then
-  pid=$PPID
-  while [[ "$pid" -gt 1 && "$(cat "/proc/$pid/comm" 2>/dev/null)" != "$agent" ]]; do
-    pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || echo 1)"
-  done
-fi
-comm="$(cat "/proc/$pid/comm" 2>/dev/null)"
+# Set state and its flags from the request and the old state. Fail when there is nothing to
+# record. Forks nothing, so it can run again under the lock.
+decide() {
+  state=$requested background=false working=false keep_since=false hold_done=false looked=false
+  # keeptabs-status and keeptabs-pick send no event and act on a snapshot, so their write can
+  # land after SessionEnd and must not bring the session back.
+  [[ -z "$event" && -z "$old" ]] && return 1
+
+  # `seen` is written when the owner looks at the session. A report held done while background
+  # work runs becomes running; a running session only loses its unseen mark; a plain done
+  # becomes idle. The caller has already checked focus.
+  if [[ "$state" == seen ]]; then
+    looked=true
+    case "$old_state:$old_working:$old_unseen" in
+    done:true:*) state=running background=$old_background working=true ;;
+    done:*) state=idle ;;
+    running:*:true) state=running background=$old_background working=$old_working keep_since=true ;;
+    *) return 1 ;;
+    esac
+  fi
+
+  if [[ "$stop_kind" == shells || "$stop_kind" == agents ]]; then
+    working=true
+    [[ "$stop_kind" == shells ]] && background=true
+    if [[ "$old_unseen" == true ]]; then
+      hold_done=true
+    else
+      state=running keep_since=true
+    fi
+  fi
+
+  set_unseen
+  [[ "$old_state" != "$state" || "$old_background" != "$background" || "$old_working" != "$working" ||
+    "$old_unseen" != "$unseen" || "$event" == UserPromptSubmit ]]
+}
 
 # Hooks do not inherit NVIM, so read location vars from the agent process.
 env_of() { tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n "s/^$1=//p"; }
-tmux_socket="$(env_of TMUX)"
-tmux_socket="${tmux_socket%%,*}"
-tmux_pane="$(env_of TMUX_PANE)"
-nvim="$(env_of NVIM)"
 
-# A session that finishes while the user is looking at it has already been seen.
-if [[ "$state" == "done" && -r "$lib" ]]; then
-  # shellcheck source=/dev/null
-  source "$lib"
-  if session_focused "$pid" "$tmux_socket" "$tmux_pane" "$nvim"; then
-    if [[ "$hold_done" == true ]]; then
-      state=running unseen=false
-    else
-      state=idle unseen=false
-    fi
+# Collect what the record needs besides the old state.
+gather_context() {
+  pid="${AGENT_PID:-}"
+  [[ -z "$pid" && "$agent" == claude ]] && pid="${CLAUDE_PID:-}"
+  if [[ -z "$pid" ]]; then
+    pid=$PPID
+    while [[ "$pid" -gt 1 && "$(cat "/proc/$pid/comm" 2>/dev/null)" != "$agent" ]]; do
+      pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || echo 1)"
+    done
   fi
+  comm="$(cat "/proc/$pid/comm" 2>/dev/null)"
+
+  tmux_socket="$(env_of TMUX)"
+  tmux_socket="${tmux_socket%%,*}"
+  tmux_pane="$(env_of TMUX_PANE)"
+  nvim="$(env_of NVIM)"
+
+  # Checked for every done request, also one that decide turns into running: the old state
+  # under the lock can still hold it done.
+  focused=false
+  if [[ "$requested" == "done" && -r "$lib" ]]; then
+    # shellcheck source=/dev/null
+    source "$lib"
+    session_focused "$pid" "$tmux_socket" "$tmux_pane" "$nvim" && focused=true
+  fi
+
+  titled_transcript="${input_transcript:-$old_transcript}"
+  title="$(title_of "$titled_transcript")"
+  gathered=true
+}
+
+# Replace the state file with the decided record.
+write_record() {
+  local record transcript="${input_transcript:-$old_transcript}"
+  # A title read from another transcript is stale; an empty one keeps the old title.
+  [[ "$transcript" == "$titled_transcript" ]] || title=""
+  record="$(
+    exec 9>&- # a hook killed here must not leave its lock with jq
+    exec jq -n --arg id "$id" --arg agent "$agent" --arg state "$state" --argjson pid "${pid:-0}" \
+      --arg comm "$comm" --arg title "$title" --arg transcript "$transcript" --arg cwd "$input_cwd" \
+      --arg tmux "$tmux_socket" --arg pane "$tmux_pane" --arg nvim "$nvim" \
+      --argjson background "$background" --argjson working "$working" --argjson keep_since "$keep_since" --argjson unseen "$unseen" --argjson old "${old:-null}" \
+      '{id: $id, agent: $agent, state: $state, since: (if $keep_since and $old.state == "running" then $old.since else now | floor end), pid: $pid, comm: $comm,
+        title: (if $title == "" then $old.title else $title end),
+        cwd: ($ENV.CLAUDE_PROJECT_DIR // (if $cwd == "" then $old.cwd else $cwd end)), transcript: $transcript,
+        tmux_socket: $tmux, tmux_pane: $pane, nvim: $nvim}
+        + (if $background then {background: true} else {} end)
+        + (if $working then {working: true} else {} end)
+        + (if $unseen then {unseen_report: true} else {} end)' 2>/dev/null
+  )" || return
+  # Covers a failed write and a signal. SessionEnd removes what SIGKILL leaves.
+  trap 'if [[ -e "$temp_file" ]]; then rm -f "$temp_file"; fi' EXIT
+  # mv keeps the lock fd: if this hook dies, its rename still ends before the next writer reads.
+  { printf '%s\n' "$record" >"$temp_file" && mv -f "$temp_file" "$file"; } 2>/dev/null
+}
+
+gathered=false
+read_old
+decide && gather_context
+# Only a decision made from the state read under the lock counts, also one to write nothing.
+acquire_lock
+read_old
+if decide && [[ "$gathered" == false ]]; then
+  release_lock
+  gather_context
+  acquire_lock
+  read_old
 fi
-
-transcript="$(jq -r '.transcript_path // empty' <<<"$input")"
-[[ -z "$transcript" ]] && transcript="$(jq -r '.transcript // empty' <<<"${old:-null}")"
-
-jq -n --arg id "$id" --arg agent "$agent" --arg state "$state" --argjson pid "${pid:-0}" \
-  --arg comm "$comm" --arg title "$(title_of "$transcript")" --arg transcript "$transcript" \
-  --arg tmux "$tmux_socket" --arg pane "$tmux_pane" --arg nvim "$nvim" \
-  --argjson background "$background" --argjson working "$working" --argjson keep_since "$keep_since" --argjson unseen "$unseen" --argjson input "$input" --argjson old "${old:-null}" \
-  '{id: $id, agent: $agent, state: $state, since: (if $keep_since and $old.state == "running" then $old.since else now | floor end), pid: $pid, comm: $comm,
-    title: (if $title == "" then $old.title else $title end),
-    cwd: ($ENV.CLAUDE_PROJECT_DIR // $input.cwd // $old.cwd), transcript: $transcript,
-    tmux_socket: $tmux, tmux_pane: $pane, nvim: $nvim}
-    + (if $background then {background: true} else {} end)
-    + (if $working then {working: true} else {} end)
-    + (if $unseen then {unseen_report: true} else {} end)' \
-  >"$file.tmp" && mv "$file.tmp" "$file"
+decide || exit 0
+# A session that finishes while the user is looking at it has already been seen.
+if [[ "$state" == "done" && "$focused" == true ]]; then
+  state=idle unseen=false
+  [[ "$hold_done" == true ]] && state=running
+fi
+write_record
+release_lock
 push_tmux "$tmux_socket"
 wake_waybar
 

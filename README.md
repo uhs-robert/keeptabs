@@ -42,6 +42,7 @@ keeptabs shows which of your Claude Code and Codex sessions are busy, finished, 
 | `jq`       | yes      |                              |
 | `rofi`     | yes      |                              |
 | bash       | yes      | 5.1+                         |
+| `flock`    | yes      | from util-linux: the hook locks each session through an empty `lock-<id>` file in `$XDG_RUNTIME_DIR/keeptabs-status/` |
 | Waybar     | yes      | for the bar module           |
 | tmux       | optional | needs `focus-events on`      |
 | kitty      | optional | needs `listen_on`, see below |

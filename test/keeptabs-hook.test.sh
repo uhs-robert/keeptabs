@@ -199,4 +199,281 @@ rm -f "$state_file"
 hook done "{\"session_id\":\"s1\",\"hook_event_name\":\"StopFailure\"}"
 check "StopFailure marks the error unseen" "done unseen=true bg=false working=false" "$(fields)"
 
+# Concurrent writers of one session. A shim pauses the first hook at a chosen program until
+# the test has seen the second hook try, so every interleaving here is forced, not timed.
+status_dir="$XDG_RUNTIME_DIR/keeptabs-status"
+lock_file="$status_dir/lock-s1"
+shims="$XDG_RUNTIME_DIR/shims"
+export GATE="$XDG_RUNTIME_DIR/gate"
+real_jq="$(type -P jq)" real_flock="$(type -P flock)" real_mv="$(type -P mv)"
+
+# make_shim <name> <program>: read the shim's shell code from stdin.
+make_shim() {
+  mkdir -p "$shims/$1"
+  {
+    # shellcheck disable=SC2016
+    printf '#!/bin/sh\n%s\n' 'pause() { : >"$GATE/reached"; n=0; until [ -e "$GATE/go" ] || [ $((n += 1)) -gt 500 ]; do sleep 0.02; done; }'
+    cat
+  } >"$shims/$1/$2"
+  chmod +x "$shims/$1/$2"
+}
+make_shim paused_writer jq <<<"[ \"\$1\" = -n ] && pause; exec $real_jq \"\$@\""
+make_shim paused_rename mv <<<"pause; exec $real_mv \"\$@\""
+make_shim paused_focus_check hyprctl <<<'pause; echo {}'
+make_shim paused_locker flock <<<"pause; exec $real_flock \"\$@\""
+make_shim paused_tmux tmux <<<'[ "$3" = list-panes ] && pause; exit 0'
+# A long wait, so a slow machine never turns a race case into the timeout case.
+make_shim patient_locker flock <<<"shift 2; : >\"\$GATE/tried\"; exec $real_flock -w 20 \"\$@\""
+make_shim failing_rename mv <<<'echo "mv: no" >&2; exit 1'
+make_shim failing_writer jq <<<"[ \"\$1\" = -n ] && { echo 'jq: no' >&2; exit 1; }; exec $real_jq \"\$@\""
+
+reset() {
+  rm -f "${state_file:?}" "${state_file:?}".tmp*
+  mkdir -p "$GATE"
+  reset_gate
+}
+reset_gate() { rm -f "${GATE:?}/reached" "${GATE:?}/go" "${GATE:?}/tried" "${GATE:?}/finished" "${GATE:?}/output"; }
+# await <name>...: wait until one of the gate files exists, for at most 10 s.
+await() {
+  local name n=0
+  until ((n++ > 500)); do
+    for name in "$@"; do [[ -e "$GATE/$name" ]] && return; done
+    sleep 0.02
+  done
+  echo "FAIL gave up waiting for $*"
+  fails=$((fails + 1))
+}
+# shim_hook <shim> <state> <payload>: run the hook with one program replaced.
+shim_hook() { PATH="$shims/$1:$PATH" hook "$2" "$3" >>"$GATE/output" 2>&1; }
+# start_hook <shim> <state> <payload>: for use with &. The exec makes $! the hook itself.
+start_hook() {
+  export PATH="$shims/$1:$PATH" AGENT_PID=$agent_pid
+  exec "$root/bin/keeptabs-hook" "$2" <<<"$3" >>"$GATE/output" 2>&1
+}
+fields_or_none() { if [[ -e "$state_file" ]]; then fields 2>&1; else echo none; fi; }
+temp_files() { compgen -G "$state_file.tmp*" || echo none; }
+lock_state() { if "$real_flock" -n "$lock_file" true; then echo free; else echo held; fi; }
+
+# race <label> <want> <first state> <first payload> <second state> <second payload>
+race() {
+  local first second
+  start_hook paused_writer "$3" "$4" &
+  first=$!
+  await reached
+  {
+    shim_hook patient_locker "$5" "$6"
+    : >"$GATE/finished"
+  } &
+  second=$!
+  await tried finished
+  : >"$GATE/go"
+  wait "$first" "$second"
+  check "$1" "$2" "$(fields_or_none)"
+  check "$1: no output" "" "$(<"$GATE/output")"
+  check "$1: no temp file" none "$(temp_files)"
+}
+look='{"session_id":"s1"}'
+end='{"session_id":"s1","hook_event_name":"SessionEnd"}'
+set_up_report() {
+  reset
+  hook running "$prompt"
+  hook done "$report"
+}
+
+set_up_report
+race "a prompt, then seen" "running unseen=false bg=false working=false" running "$prompt" seen "$look"
+set_up_report
+race "seen, then a prompt" "running unseen=false bg=false working=false" seen "$look" running "$prompt"
+reset
+hook running "$prompt"
+race "the watcher's done, then a Stop report" "done unseen=true bg=false working=false" done "$look" done "$report"
+reset
+hook running "$prompt"
+race "a Stop report, then the watcher's done" "done unseen=true bg=false working=false" done "$report" done "$look"
+set_up_report
+hook running "$tool"
+race "a held Working. Stop, then seen" "running unseen=false bg=true working=true" done "$working" seen "$look"
+set_up_report
+hook running "$tool"
+race "seen, then a Working. Stop" "running unseen=false bg=true working=true" seen "$look" done "$working"
+set_up_report
+race "seen, then SessionEnd" none seen "$look" end "$end"
+reset
+hook running "$prompt"
+race "the watcher's done, then SessionEnd" none done "$look" end "$end"
+
+set_up_report
+hook end "$end"
+for late in done idle seen; do
+  hook "$late" "$look"
+  check "$late with no event after SessionEnd leaves no ghost" none "$(fields_or_none)"
+done
+
+reset
+hook running "$prompt"
+start_hook paused_focus_check done "$look" &
+watcher=$!
+await reached
+hook end "$end"
+: >"$GATE/go"
+wait "$watcher"
+check "SessionEnd between the watcher's first read and its lock leaves no ghost" none "$(fields_or_none)"
+
+# A hook that first reads a state with nothing to change decides again under the lock.
+reset
+hook running "$prompt"
+start_hook paused_locker running "$tool" &
+late_tool=$!
+await reached finished
+hook done "$report"
+: >"$GATE/go"
+wait "$late_tool"
+check "a no-op read before the lock does not count" "running unseen=true bg=false working=false" "$(fields_or_none)"
+
+# The same the other way round: a change decided before the lock is void under it.
+set_up_report
+start_hook paused_locker seen "$look" &
+late_seen=$!
+await reached
+hook running "$prompt"
+hook seen "$look"
+jq '.since = 1000' "$state_file" >"$state_file.t" && mv "$state_file.t" "$state_file"
+: >"$GATE/go"
+wait "$late_seen"
+check "a write decided before the lock does not count" "running 1000 false" "$(summary)"
+
+# Corrupt state files: cut off, with a tail, two values, not an object, empty.
+for corrupt in '{"id":"s1","sta' '{"id":"s1","state":"done"}ne"}' '{"state":"done"}{"state":"idle"}' '[1]' ''; do
+  reset
+  printf '%s' "$corrupt" >"$state_file"
+  hook running "$tool" >"$GATE/output" 2>&1
+  check "a write repairs the corrupt file '$corrupt'" "running unseen=false bg=false working=false" "$(fields_or_none)"
+  check "a write repairs the corrupt file '$corrupt': no output" "" "$(<"$GATE/output")"
+done
+
+# Locking trouble never stops a write.
+reset
+exec 8<>"$lock_file"
+"$real_flock" 8
+started_us="${EPOCHREALTIME/./}"
+hook running "$prompt" >"$GATE/output" 2>&1 8>&-
+status=$?
+waited_ms=$(((${EPOCHREALTIME/./} - started_us) / 1000))
+check "a held lock: exit status, output, record" "0  running unseen=false bg=false working=false" "$status $(<"$GATE/output") $(fields_or_none)"
+check "a held lock: waits one second" yes "$( ((waited_ms >= 900 && waited_ms < 5000)) && echo yes || echo "$waited_ms ms")"
+hook end "$end" >"$GATE/output" 2>&1 8>&-
+check "a held lock: SessionEnd still deletes" "0  none" "$? $(<"$GATE/output") $(fields_or_none)"
+exec 8>&-
+
+no_flock="$XDG_RUNTIME_DIR/no_flock"
+mkdir "$no_flock"
+for program in bash env cat jq readlink mkdir mv rm tr sed awk tac grep; do
+  ln -s "$(type -P "$program")" "$no_flock/$program"
+done
+cp "$XDG_RUNTIME_DIR/bin/hyprctl" "$no_flock/"
+reset
+PATH="$no_flock" hook running "$prompt" >"$GATE/output" 2>&1
+check "flock missing" "0  running unseen=false bg=false working=false" "$? $(<"$GATE/output") $(fields_or_none)"
+
+mv "$status_dir" "$status_dir.away"
+reset
+hook running "$prompt" >"$GATE/output" 2>&1
+check "lock directory missing" "0  running unseen=false bg=false working=false free" "$? $(<"$GATE/output") $(fields_or_none) $(lock_state)"
+chmod 500 "$status_dir"
+hook running '{"session_id":"s2","hook_event_name":"UserPromptSubmit"}' >"$GATE/output" 2>&1
+check "lock directory not writable" "0  running" "$? $(<"$GATE/output") $(jq -r .state "$XDG_RUNTIME_DIR/keeptabs/s2.json")"
+rm -f "${XDG_RUNTIME_DIR:?}/keeptabs/s2.json"
+chmod 700 "$status_dir"
+mv "$status_dir" "$status_dir.old"
+: >"$status_dir"
+reset
+hook running "$prompt" >"$GATE/output" 2>&1
+check "a file in place of the lock directory" "0  running unseen=false bg=false working=false" "$? $(<"$GATE/output") $(fields_or_none)"
+mv "$status_dir" "$status_dir.file"
+mv "$status_dir.away" "$status_dir"
+
+# Failed writes keep the old record and leave no temp file.
+for failure in failing_rename failing_writer; do
+  set_up_report
+  shim_hook "$failure" running "$prompt"
+  check "$failure" "0  done unseen=true bg=false working=false none" "$? $(<"$GATE/output") $(fields_or_none) $(temp_files)"
+done
+chmod 500 "$XDG_RUNTIME_DIR/keeptabs"
+hook running "$prompt" >"$GATE/output" 2>&1
+check "state directory not writable" "0  done unseen=true bg=false working=false none" "$? $(<"$GATE/output") $(fields_or_none) $(temp_files)"
+chmod 700 "$XDG_RUNTIME_DIR/keeptabs"
+
+# A holder that dies frees the lock at once, while its jq still runs.
+set_up_report
+start_hook paused_writer running "$prompt" &
+holder=$!
+await reached
+check "a paused writer holds the lock" held "$(lock_state)"
+kill -KILL "$holder"
+wait "$holder" 2>/dev/null
+check "a killed writer frees the lock" free "$(lock_state)"
+: >"$GATE/go"
+check "a killed writer leaves the old record" "done unseen=true bg=false working=false" "$(fields_or_none)"
+
+set_up_report
+start_hook paused_rename running "$prompt" &
+holder=$!
+await reached
+check "a paused rename has its own temp file" "$state_file.tmp.$holder" "$(temp_files)"
+kill -TERM "$holder"
+wait "$holder" 2>/dev/null
+check "a terminated writer removes its temp file" none "$(temp_files)"
+check "a rename that outlives its hook holds the lock" held "$(lock_state)"
+: >"$GATE/go"
+"$real_flock" -w 10 "$lock_file" true
+check "a terminated writer leaves the old record" "done unseen=true bg=false working=false" "$(fields_or_none)"
+
+# A temp file left by a killed hook: a reused pid overwrites it, SessionEnd removes it.
+reset
+printf 'left over' >"$state_file.tmp.1"
+printf '{}' >"$state_file.tmp.x.json"
+hook running "$prompt"
+hook end "$end"
+check "SessionEnd removes leftover temp files and nothing else" "$state_file.tmp.x.json" "$(temp_files)"
+reset
+(
+  printf '%1000s' x >"$state_file.tmp.$BASHPID"
+  start_hook none running "$prompt"
+)
+check "a reused pid overwrites the leftover temp file" "running unseen=false bg=false working=false none" "$(fields_or_none) $(temp_files)"
+
+# The lock is free while the push to tmux still runs.
+reset
+socket="$XDG_RUNTIME_DIR/fake-tmux-socket"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$socket"
+TMUX="$socket,0,0" TMUX_PANE=%1 sleep 600 &
+pane_pid=$!
+for change in running end; do
+  reset_gate
+  PATH="$shims/paused_tmux:$PATH" AGENT_PID=$pane_pid "$root/bin/keeptabs-hook" "$change" <<<"$prompt" &
+  pusher=$!
+  await reached
+  check "the lock is free while a $change write pushes to tmux" free "$(lock_state)"
+  : >"$GATE/go"
+  wait "$pusher"
+done
+kill "$pane_pid"
+
+reset
+start_hook paused_focus_check done "$report" &
+looker=$!
+await reached
+check "the lock is free during the focus check" free "$(lock_state)"
+: >"$GATE/go"
+wait "$looker"
+
+# A session id reaches no file outside the two directories and truncates nothing.
+reset
+printf 'keep' >"$lock_file"
+hook running "$prompt"
+check "locking does not truncate" keep "$(<"$lock_file")"
+hook running '{"session_id":"a/b","hook_event_name":"UserPromptSubmit"}' >"$GATE/output" 2>&1
+check "a session id with a slash" "0 " "$? $(<"$GATE/output")"
+check "the state directory holds only the state file" "s1.json" "$(ls -A "$XDG_RUNTIME_DIR/keeptabs")"
+
 exit $((fails > 0))
