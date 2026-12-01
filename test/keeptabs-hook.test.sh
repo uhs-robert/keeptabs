@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Feed sample hook payloads to keeptabs-hook against a temp state dir.
+# Nothing here may reach the owner's own tmux, nvim, kitty or Hyprland.
+unset TMUX TMUX_PANE NVIM NVIM_LISTEN_ADDRESS KITTY_LISTEN_ON KITTY_PID KITTY_WINDOW_ID KITTY_PUBLIC_KEY \
+  HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY DISPLAY
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export XDG_RUNTIME_DIR HOME
 XDG_RUNTIME_DIR="$(mktemp -d)"
@@ -207,12 +210,20 @@ shims="$XDG_RUNTIME_DIR/shims"
 export GATE="$XDG_RUNTIME_DIR/gate"
 real_jq="$(type -P jq)" real_flock="$(type -P flock)" real_mv="$(type -P mv)"
 
-# make_shim <name> <program>: read the shim's shell code from stdin.
+# make_shim <name> <program>: read the shim's shell code from stdin. Its `pause [stage]` waits
+# for the stage's go file, and records when it gives up after 10 s.
 make_shim() {
   mkdir -p "$shims/$1"
   {
     # shellcheck disable=SC2016
-    printf '#!/bin/sh\n%s\n' 'pause() { : >"$GATE/reached"; n=0; until [ -e "$GATE/go" ] || [ $((n += 1)) -gt 500 ]; do sleep 0.02; done; }'
+    printf '#!/bin/sh\n%s\n' 'pause() {
+      : >"$GATE/$1reached"
+      n=0
+      until [ -e "$GATE/$1go" ]; do
+        [ $((n += 1)) -gt 500 ] && { : >"$GATE/expired"; return; }
+        sleep 0.02
+      done
+    }'
     cat
   } >"$shims/$1/$2"
   chmod +x "$shims/$1/$2"
@@ -221,6 +232,8 @@ make_shim paused_writer jq <<<"[ \"\$1\" = -n ] && pause; exec $real_jq \"\$@\""
 make_shim paused_rename mv <<<"pause; exec $real_mv \"\$@\""
 make_shim paused_focus_check hyprctl <<<'pause; echo {}'
 make_shim paused_locker flock <<<"pause; exec $real_flock \"\$@\""
+make_shim paused_second_gather flock <<<"[ -e \"\$GATE/go\" ] && { shift 2; : >\"\$GATE/tried\"; exec $real_flock -w 20 \"\$@\"; }; pause; exec $real_flock \"\$@\""
+make_shim paused_second_gather hyprctl <<<'pause second_; echo {}'
 make_shim paused_tmux tmux <<<'[ "$3" = list-panes ] && pause; exit 0'
 # A long wait, so a slow machine never turns a race case into the timeout case.
 make_shim patient_locker flock <<<"shift 2; : >\"\$GATE/tried\"; exec $real_flock -w 20 \"\$@\""
@@ -232,7 +245,10 @@ reset() {
   mkdir -p "$GATE"
   reset_gate
 }
-reset_gate() { rm -f "${GATE:?}/reached" "${GATE:?}/go" "${GATE:?}/tried" "${GATE:?}/finished" "${GATE:?}/output"; }
+reset_gate() {
+  local name
+  for name in reached go second_reached second_go tried finished expired output; do rm -f "${GATE:?}/$name"; done
+}
 # await <name>...: wait until one of the gate files exists, for at most 10 s.
 await() {
   local name n=0
@@ -242,6 +258,11 @@ await() {
   done
   echo "FAIL gave up waiting for $*"
   fails=$((fails + 1))
+}
+# release [stage]: let the paused program go on, unless it already went on by itself.
+release() {
+  check "the pause lasted until its release" yes "$([[ -e "$GATE/expired" ]] && echo no || echo yes)"
+  : >"$GATE/${1:-}go"
 }
 # shim_hook <shim> <state> <payload>: run the hook with one program replaced.
 shim_hook() { PATH="$shims/$1:$PATH" hook "$2" "$3" >>"$GATE/output" 2>&1; }
@@ -266,7 +287,7 @@ race() {
   } &
   second=$!
   await tried finished
-  : >"$GATE/go"
+  release
   wait "$first" "$second"
   check "$1" "$2" "$(fields_or_none)"
   check "$1: no output" "" "$(<"$GATE/output")"
@@ -315,7 +336,7 @@ start_hook paused_focus_check done "$look" &
 watcher=$!
 await reached
 hook end "$end"
-: >"$GATE/go"
+release
 wait "$watcher"
 check "SessionEnd between the watcher's first read and its lock leaves no ghost" none "$(fields_or_none)"
 
@@ -326,7 +347,7 @@ start_hook paused_locker running "$tool" &
 late_tool=$!
 await reached finished
 hook done "$report"
-: >"$GATE/go"
+release
 wait "$late_tool"
 check "a no-op read before the lock does not count" "running unseen=true bg=false working=false" "$(fields_or_none)"
 
@@ -338,9 +359,27 @@ await reached
 hook running "$prompt"
 hook seen "$look"
 jq '.since = 1000' "$state_file" >"$state_file.t" && mv "$state_file.t" "$state_file"
-: >"$GATE/go"
+release
 wait "$late_seen"
 check "a write decided before the lock does not count" "running 1000 false" "$(summary)"
+
+# A write that first looked like a no-op gathers its context late: between two locks, not under one.
+set_up_report
+start_hook paused_second_gather done "$look" &
+late_done=$!
+await reached
+hook running "$prompt"
+release
+await second_reached
+check "the lock is free during a late gather" free "$(lock_state)"
+exec 8<>"$lock_file"
+"$real_flock" -w 1 8
+release second_
+await tried
+rm -f "${state_file:?}"
+exec 8>&-
+wait "$late_done"
+check "a late gather decides again under a second lock" none "$(fields_or_none)"
 
 # Corrupt state files: cut off, with a tail, two values, not an object, empty.
 for corrupt in '{"id":"s1","sta' '{"id":"s1","state":"done"}ne"}' '{"state":"done"}{"state":"idle"}' '[1]' ''; do
@@ -412,7 +451,7 @@ check "a paused writer holds the lock" held "$(lock_state)"
 kill -KILL "$holder"
 wait "$holder" 2>/dev/null
 check "a killed writer frees the lock" free "$(lock_state)"
-: >"$GATE/go"
+release
 check "a killed writer leaves the old record" "done unseen=true bg=false working=false" "$(fields_or_none)"
 
 set_up_report
@@ -424,7 +463,7 @@ kill -TERM "$holder"
 wait "$holder" 2>/dev/null
 check "a terminated writer removes its temp file" none "$(temp_files)"
 check "a rename that outlives its hook holds the lock" held "$(lock_state)"
-: >"$GATE/go"
+release
 "$real_flock" -w 10 "$lock_file" true
 check "a terminated writer leaves the old record" "done unseen=true bg=false working=false" "$(fields_or_none)"
 
@@ -454,7 +493,7 @@ for change in running end; do
   pusher=$!
   await reached
   check "the lock is free while a $change write pushes to tmux" free "$(lock_state)"
-  : >"$GATE/go"
+  release
   wait "$pusher"
 done
 kill "$pane_pid"
@@ -464,8 +503,21 @@ start_hook paused_focus_check done "$report" &
 looker=$!
 await reached
 check "the lock is free during the focus check" free "$(lock_state)"
-: >"$GATE/go"
+release
 wait "$looker"
+
+# A hung focus helper does not delay a Working. Stop.
+reset
+hook running "$prompt"
+{
+  shim_hook paused_focus_check done "$working"
+  : >"$GATE/finished"
+} &
+working_stop=$!
+await reached finished
+check "a Working. Stop is recorded with a hung focus helper" "running unseen=false bg=true working=true" "$(fields_or_none)"
+release
+wait "$working_stop"
 
 # A session id reaches no file outside the two directories and truncates nothing.
 reset
