@@ -24,7 +24,7 @@ keeptabs shows which of your Claude Code and Codex sessions are busy, finished, 
 
 - **Waybar module**: shows an icon per state with a count: when busy the icon bobs up and down, pulses when waiting on you, and hides automatically when no agents are running.
 - **Jump to an Agent, Anywhere**: a rofi list of every session with its state, title, project, location, and age. Picking one directly focuses the pane/buffer within a window, a lone session skips rofi.
-- **Background work**: a Claude session whose last message is `Working.` (or `Waiting.`) while background tasks still run shows `running`, not `done`. A report you have not seen stays `done` until you open the window.
+- **Background work**: a report you have not looked at shows `done`, even while background tasks run. Once seen, the session shows `running` while tasks run and `idle` when none do. A last message of exactly `Working.`, `Idle.` or `Waiting.` is no report: it shows `running` with tasks and `idle` without, and never hides an earlier unseen report.
 - **Seen tracking**: statuses update whenever you look at the window, however you get there. So, statuses clear automatically and only new actionable information is displayed.
 
 |                                                         Icon                                                          | State   | Meaning                                        |

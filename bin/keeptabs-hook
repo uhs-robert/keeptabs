@@ -96,24 +96,28 @@ fi
 # means the owner looked.
 [[ "$requested" == idle && -z "$event" ]] && requested=seen
 
-# The orchestrator ends a turn with "Working." while its background tasks run. That is not
-# done, unless an earlier report is still unseen. Claude lists only running or pending tasks,
-# so a finished task never counts. Claude reports itself busy while an agent or workflow
-# runs, but its status file goes idle with only shells or monitors, and keeptabs-status would
-# read that as an interrupt. `background` marks that case so the watcher skips the session.
-stop_kind=none
-if [[ "$requested" == "done" && "$event" == Stop && "$agent" == claude ]]; then
-  stop_kind="$(jq -r '
-    if ((.last_assistant_message | type) == "string"
-      and (.last_assistant_message | gsub("^\\s+|\\s+$"; "") | . == "Working." or . == "Waiting.")
-      and (.background_tasks | type) == "array" and (.background_tasks | length) > 0)
-    then (if all(.background_tasks[]; .type == "shell" or .type == "monitor") then "shells" else "agents" end)
-    else "none" end' <<<"$input" 2>/dev/null)"
+# A Stop is a report unless the last message is exactly "Working.", "Idle." or "Waiting."
+# (trimmed). stop_work says what background work the Stop lists: none, shells (shells or
+# monitors only) or agents. Claude lists only running or pending tasks, so a finished task never
+# counts. Claude reports itself busy while an agent or workflow runs, but its status file goes
+# idle with only shells or monitors, and keeptabs-status would read that as an interrupt.
+# `background` marks that case so the watcher skips the session.
+is_stop=false stop_marker=false stop_work=none
+if [[ "$requested" == "done" && "$event" == Stop ]]; then
+  is_stop=true
+  IFS=' ' read -r stop_marker stop_work < <(jq -r '
+    [(.last_assistant_message | type) == "string"
+       and (.last_assistant_message | gsub("^\\s+|\\s+$"; "") | . == "Working." or . == "Idle." or . == "Waiting."),
+     if (.background_tasks | type) == "array" and (.background_tasks | length) > 0
+     then (if all(.background_tasks[]; .type == "shell" or .type == "monitor") then "shells" else "agents" end)
+     else "none" end] | map(tostring) | join(" ")' <<<"$input" 2>/dev/null)
+  [[ "$stop_marker" == true ]] || stop_marker=false
+  [[ "$stop_work" == shells || "$stop_work" == agents ]] || stop_work=none
 fi
 
 # Set old to the state file's content and old_* to its fields. Fields the file carries beyond
 # state: unseen_report (a report the owner has not looked at), working (background work was in
-# flight at the last Working. Stop) and background (that work is shells or monitors only, see
+# flight at the last Stop) and background (that work is shells or monitors only, see
 # above). A corrupt file counts as no file, so the next event repairs it.
 parsed_content="" old="" old_state=none old_background=false old_working=false old_unseen=false old_transcript=""
 read_old() {
@@ -141,40 +145,56 @@ set_unseen() {
     unseen=false
   elif [[ "$state" == idle ]]; then
     [[ "$event" == SessionStart && "$source" == compact ]] || unseen=false
-  elif [[ "$state" == "done" && ("$event" == Stop || "$event" == StopFailure) && "$hold_done" == false ]]; then
+  elif [[ "$state" == "done" && ("$event" == Stop || "$event" == StopFailure) ]]; then
     unseen=true
+  fi
+}
+
+# The one place that turns the facts into a color: an unseen report is done, else running work
+# is running, else idle. Reads working; the argument says whether a report is unseen.
+derive_state() {
+  if [[ "$1" == true ]]; then
+    state="done"
+  elif [[ "$working" == true ]]; then
+    state=running
+  else
+    state=idle
   fi
 }
 
 # Set state and its flags from the request and the old state. Fail when there is nothing to
 # record. Forks nothing, so it can run again under the lock.
 decide() {
-  state=$requested background=false working=false keep_since=false hold_done=false looked=false
+  state=$requested background=false working=false keep_since=false looked=false
   # keeptabs-status and keeptabs-pick send no event and act on a snapshot, so their write can
   # land after SessionEnd and must not bring the session back.
   [[ -z "$event" && -z "$old" ]] && return 1
 
-  # `seen` is written when the owner looks at the session. A report held done while background
-  # work runs becomes running; a running session only loses its unseen mark; a plain done
-  # becomes idle. The caller has already checked focus.
+  # `seen` is written when the owner looks at the session. A done session becomes running
+  # while background work runs, else idle; a running session only loses its unseen mark. The
+  # caller has already checked focus.
   if [[ "$state" == seen ]]; then
     looked=true
-    case "$old_state:$old_working:$old_unseen" in
-    done:true:*) state=running background=$old_background working=true ;;
-    done:*) state=idle ;;
-    running:*:true) state=running background=$old_background working=$old_working keep_since=true ;;
+    case "$old_state:$old_unseen" in
+    done:*)
+      working=$old_working
+      [[ "$working" == true ]] && background=$old_background
+      derive_state false
+      ;;
+    running:true) state=running background=$old_background working=$old_working keep_since=true ;;
     *) return 1 ;;
     esac
   fi
 
-  if [[ "$stop_kind" == shells || "$stop_kind" == agents ]]; then
-    working=true
-    [[ "$stop_kind" == shells ]] && background=true
-    if [[ "$old_unseen" == true ]]; then
-      hold_done=true
-    else
-      state=running keep_since=true
-    fi
+  # A report is unseen. A Working., Idle. or Waiting. Stop is no report, so it only keeps an
+  # earlier unseen one.
+  if [[ "$is_stop" == true ]]; then
+    [[ "$stop_work" != none ]] && working=true
+    [[ "$stop_work" == shells ]] && background=true
+    held=$old_unseen
+    [[ "$stop_marker" == false ]] && held=true
+    derive_state "$held"
+    [[ "$state" == running ]] && keep_since=true
   fi
 
   set_unseen
@@ -202,8 +222,8 @@ gather_context() {
   tmux_pane="$(env_of TMUX_PANE)"
   nvim="$(env_of NVIM)"
 
-  # kitten and nvim can hang, so a Working. Stop does not ask. If the lock turns that Stop into
-  # a held done, it stays unseen until keeptabs-status finds it focused.
+  # kitten and nvim can hang, so a Stop that is not done does not ask. If the lock turns that
+  # Stop into a held done, it stays unseen until keeptabs-status finds it focused.
   focused=false
   if [[ "$state" == "done" && -r "$lib" ]]; then
     # shellcheck source=/dev/null
@@ -256,8 +276,8 @@ fi
 decide || exit 0
 # A session that finishes while the user is looking at it has already been seen.
 if [[ "$state" == "done" && "$focused" == true ]]; then
-  state=idle unseen=false
-  [[ "$hold_done" == true ]] && state=running
+  unseen=false
+  derive_state false
 fi
 write_record
 release_lock
