@@ -42,10 +42,10 @@ task='{"id":"t1","type":"shell","status":"running","description":"d"}'
 expect "Stop with Working. and a task stays running" running done "{$stop,\"last_assistant_message\":\"Working.\",\"background_tasks\":[$task]}"
 expect "Stop with Waiting. and a task stays running" running done "{$stop,\"last_assistant_message\":\"Waiting.\",\"background_tasks\":[$task]}"
 expect "Stop with padded Working. stays running" running done "{$stop,\"last_assistant_message\":\"  Working.\\n\",\"background_tasks\":[$task]}"
-expect "Stop with Idle. is done" done done "{$stop,\"last_assistant_message\":\"Idle.\",\"background_tasks\":[$task]}"
-expect "Stop with Working. and no tasks is done" done done "{$stop,\"last_assistant_message\":\"Working.\",\"background_tasks\":[]}"
-expect "Stop with Working. and null tasks is done" done done "{$stop,\"last_assistant_message\":\"Working.\",\"background_tasks\":null}"
-expect "Stop with Working. and missing tasks is done" done done "{$stop,\"last_assistant_message\":\"Working.\"}"
+expect "Stop with Idle. and a task stays running" running done "{$stop,\"last_assistant_message\":\"Idle.\",\"background_tasks\":[$task]}"
+expect "Stop with Working. and no tasks is idle" idle done "{$stop,\"last_assistant_message\":\"Working.\",\"background_tasks\":[]}"
+expect "Stop with Working. and null tasks is idle" idle done "{$stop,\"last_assistant_message\":\"Working.\",\"background_tasks\":null}"
+expect "Stop with Working. and missing tasks is idle" idle done "{$stop,\"last_assistant_message\":\"Working.\"}"
 expect "Stop with null message and a task is done" done done "{$stop,\"last_assistant_message\":null,\"background_tasks\":[$task]}"
 expect "Stop with missing message and a task is done" done done "{$stop,\"background_tasks\":[$task]}"
 expect "Stop with a longer message ending in Working. is done" done done "{$stop,\"last_assistant_message\":\"All set. Working.\",\"background_tasks\":[$task]}"
@@ -201,6 +201,75 @@ check "a Stop after the watcher's done still marks the report" "done unseen=true
 rm -f "$state_file"
 hook done "{\"session_id\":\"s1\",\"hook_event_name\":\"StopFailure\"}"
 check "StopFailure marks the error unseen" "done unseen=true bg=false working=false" "$(fields)"
+
+# The color rule. Each row of: a Stop is a report unless its message is Working., Idle. or
+# Waiting.; a report is done until looked at; otherwise running work shows running, else idle.
+stop_with() { # <message> [task json]: a Claude Stop payload
+  jq -nc --arg m "$1" --argjson t "[${2:-}]" '{session_id: "s1", hook_event_name: "Stop", last_assistant_message: $m, background_tasks: $t}'
+}
+look='{"session_id":"s1"}'
+rm -f "$state_file"
+hook done "$(stop_with "Report." "$task")"
+check "rule: a report with work running is done and unseen" "done unseen=true bg=true working=true" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Report.")"
+check "rule: a report with no work is done and unseen" "done unseen=true bg=false working=false" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Working." "$task")"
+check "rule: Working. with work and no report is running" "running unseen=false bg=true working=true" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Idle." "$agent_task")"
+check "rule: Idle. with work and no report is running" "running unseen=false bg=false working=true" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Idle.")"
+check "rule: Idle. with no earlier report is idle" "idle unseen=false bg=false working=false" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Waiting.")"
+check "rule: the old Waiting. with no work is idle" "idle unseen=false bg=false working=false" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with $'  Idle.  \n')"
+check "rule: Idle. with trailing whitespace is idle" "idle unseen=false bg=false working=false" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "All set. Working." "$task")"
+check "rule: a report that ends in Working. is done" "done unseen=true bg=true working=true" "$(fields)"
+
+rm -f "$state_file"
+hook done "$(stop_with "Report.")"
+hook done "$(stop_with "Idle.")"
+check "rule: Idle. keeps an unseen report done" "done unseen=true bg=false working=false" "$(fields)"
+hook done "$(stop_with "Working." "$task")"
+check "rule: Working. keeps an unseen report done and records the work" "done unseen=true bg=true working=true" "$(fields)"
+hook done "$(stop_with "Second report.")"
+check "rule: a second report before the first is seen stays done" "done unseen=true bg=false working=false" "$(fields)"
+
+# A report that arrives while the window has focus is already looked at.
+focus
+rm -f "$state_file"
+hook done "$(stop_with "Report." "$agent_task")"
+check "rule: a focused report with work is running" "running unseen=false bg=false working=true" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Report.")"
+check "rule: a focused report with no work is idle" "idle unseen=false bg=false working=false" "$(fields)"
+unfocus
+
+# Looking at an unseen report goes to running with work, else idle.
+rm -f "$state_file"
+hook done "$(stop_with "Report." "$task")"
+hook idle "$look"
+check "rule: seeing a report with work running is running" "running unseen=false bg=true working=true" "$(fields)"
+rm -f "$state_file"
+hook done "$(stop_with "Report.")"
+hook idle "$look"
+check "rule: seeing a report with no work is idle" "idle unseen=false bg=false working=false" "$(fields)"
+
+# Codex sends no background field.
+codex_hook() { AGENT_PID=$agent_pid "$root/bin/keeptabs-hook" done codex <<<"$1"; }
+rm -f "$state_file"
+codex_hook "{$stop,\"last_assistant_message\":\"Report.\"}"
+check "rule: a Codex Stop with no background field is done" "done unseen=true bg=false working=false" "$(fields)"
+rm -f "$state_file"
+codex_hook "{$stop,\"last_assistant_message\":\"Idle.\"}"
+check "rule: a Codex Idle. Stop with no background field is idle" "idle unseen=false bg=false working=false" "$(fields)"
 
 # Concurrent writers of one session. A shim pauses the first hook at a chosen program until
 # the test has seen the second hook try, so every interleaving here is forced, not timed.
