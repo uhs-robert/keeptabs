@@ -31,48 +31,140 @@ sessions() {
 
 tmux_cmd() { tmux -S "$socket" "$@"; }
 
+# Print the Hyprland window showing process $1, found in the `hyprctl clients -j` list $2, as \x1f-separated
+# terminal pid, address, kitty window id and OS window title. Fails when no window holds the process, as for
+# ssh or nested tmux clients. The address is empty when one terminal owns several OS windows that titles
+# cannot tell apart.
+locate_window() {
+  local pids term_pid kitty_sock kitty_id="" title="" address
+  pids="$(ancestors "$1" | jq -s .)"
+  term_pid="$(jq -r --argjson p "$pids" '[.[].pid | select(IN($p[]))][0] // empty' <<<"$2")"
+  [[ -n "$term_pid" ]] || return 1
+
+  kitty_sock="${XDG_RUNTIME_DIR:-/tmp}/kitty-$term_pid"
+  if [[ -S "$kitty_sock" ]]; then
+    # The OS window carries the title of its active tab's active window, not necessarily of ours.
+    IFS=$'\x1f' read -r kitty_id title < <(kitten @ --to "unix:$kitty_sock" ls | jq -r --argjson p "$pids" '
+      first(.[] | . as $os
+        | .tabs[].windows[]
+        | select((.pid | IN($p[])) or any(.foreground_processes[]; .pid | IN($p[])))
+        | [.id, first($os.tabs[] | select(.is_active) | .windows[] | select(.is_active) | .title)])
+      | map(tostring) | join("\u001f")')
+  fi
+  address="$(jq -r --argjson pid "$term_pid" --arg title "$title" '
+    [.[] | select(.pid == $pid)]
+    | if length > 1 then map(select(.title == $title)) else . end
+    | if length == 1 then .[0].address else "" end' <<<"$2")"
+  printf '%s\x1f%s\x1f%s\x1f%s\n' "$term_pid" "$address" "$kitty_id" "$title"
+}
+
+kitty_title() {
+  kitten @ --to "unix:${XDG_RUNTIME_DIR:-/tmp}/kitty-$1" ls |
+    jq -r --argjson id "$2" 'first(.[].tabs[].windows[] | select(.id == $id) | .title)'
+}
+
+# Pick an address for terminal $1 when locate_window could not: kitty window $2 had OS window title $3,
+# and $4 is set if a tmux client in it was just switched.
+settled_address() {
+  local term_pid="$1" kitty_id="$2" old_title="$3" switched="$4" title="$3" windows try tries=0
+  # The switch retitles the window a moment later, and only the new title sets it apart from its twin.
+  [[ -n "$kitty_id" && -n "$switched" ]] && tries=10
+  for ((try = 0; ; try++)); do
+    [[ -n "$kitty_id" ]] && title="$(kitty_title "$term_pid" "$kitty_id")"
+    windows="$(hyprctl clients -j)"
+    ((try < tries)) || break
+    [[ "$title" != "$old_title" ]] &&
+      jq -e --argjson pid "$term_pid" --arg title "$title" \
+        '[.[] | select(.pid == $pid and .title == $title)] | length == 1' <<<"$windows" >/dev/null &&
+      break
+    sleep 0.05
+  done
+  jq -r --argjson pid "$term_pid" --arg title "$title" --arg session "${session:-}" '
+    [.[] | select(.pid == $pid)] as $c
+    | ([$c[] | select(.title == $title)]
+       + [$c[] | select($session != "" and (.title | ascii_downcase | contains($session | ascii_downcase)))]
+       + $c)[0].address // empty' <<<"$windows"
+}
+
+# Fails when the window is gone. hyprctl exits 0 for a missing window, so only its "ok" counts.
+focus_address() {
+  # Lua-config Hyprland rejects the classic dispatcher syntax, and classic configs reject Lua.
+  [[ "$(hyprctl dispatch "hl.dsp.focus({ window = 'address:$1' })" 2>&1)" == ok ]] ||
+    [[ "$(hyprctl dispatch focuswindow "address:$1" 2>&1)" == ok ]]
+}
+
+# Focus what locate_window found: the kitty tab and split, then the Hyprland window.
+focus_window() {
+  local term_pid="$1" address="$2" kitty_id="$3" title="$4" switched="${5:-}"
+  [[ -z "$kitty_id" ]] ||
+    kitten @ --to "unix:${XDG_RUNTIME_DIR:-/tmp}/kitty-$term_pid" focus-window --match "id:$kitty_id"
+  [[ -n "$address" ]] || address="$(settled_address "$term_pid" "$kitty_id" "$title" "$switched")"
+  [[ -n "$address" ]] && focus_address "$address"
+}
+
+# Print the tmux clients that can show session $1, best first: already on it, then out of a special
+# workspace, then on workspace $3, then last used. $2 is the Hyprland client list; when it is empty
+# (no Hyprland) only clients already on the session qualify.
+rank_clients() {
+  local session_id="$1" windows="$2" workspace="$3"
+  local activity pid control client_session tty on_session special current found term_pid address kitty_id title
+  while read -r activity pid control client_session tty; do
+    [[ "$control" == 0 ]] || continue
+    on_session=0 special=0 current=0 term_pid="" address="" kitty_id="" title=""
+    [[ "$client_session" == "$session_id" ]] && on_session=1
+    if [[ -n "$windows" ]]; then
+      found="$(locate_window "$pid" "$windows")" || continue
+      IFS=$'\x1f' read -r term_pid address kitty_id title <<<"$found"
+      read -r special current < <(jq -r --arg address "$address" --argjson workspace "${workspace:-0}" '
+        first(.[] | select(.address == $address) | .workspace) // {id: 0, name: ""}
+        | "\(if .name | startswith("special") then 1 else 0 end) \(if .id == $workspace then 1 else 0 end)"' <<<"$windows")
+    elif ((! on_session)); then
+      continue
+    fi
+    printf '%s\x1f' "$on_session" "$special" "$current" "$activity" "$tty" "$term_pid" "$address" "$kitty_id"
+    printf '%s\n' "$title"
+  done < <(tmux_cmd list-clients -F '#{client_activity} #{client_pid} #{client_control_mode} #{session_id} #{client_tty}') |
+    sort -t $'\x1f' -k1,1nr -k2,2n -k3,3nr -k4,4nr
+}
+
+# Show the agent's pane in an open terminal and focus it. Fails after opening a new one instead.
 focus_tmux() {
-  local client
-  session="$(tmux_cmd display -p -t "$pane" '#{session_name}')" || return 1
-  client="$(tmux_cmd list-clients -t "$session" -F '#{client_activity} #{client_pid} #{client_tty}' | sort -rn | head -n 1)"
+  local session_id windows workspace candidates
+  local on_session special current activity tty term_pid address kitty_id title switched
+  # The id names exactly one session, where a name given to -t also matches as a prefix.
+  read -r session_id session < <(tmux_cmd display -p -t "$pane" '#{session_id} #{session_name}')
+  [[ -n "$session_id" ]] || {
+    echo "keeptabs-pick: no tmux pane '$pane' on $socket" >&2
+    return 1
+  }
+  windows="$(hyprctl clients -j 2>/dev/null | jq -c 'arrays' 2>/dev/null)"
+  workspace="$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id // empty' 2>/dev/null)"
+  # Ranked before select-window, which retitles the terminals already on the session.
+  candidates="$(rank_clients "$session_id" "$windows" "$workspace")"
 
   tmux_cmd select-window -t "$pane"
   tmux_cmd select-pane -t "$pane"
 
-  if [[ -z "$client" ]]; then
-    kitty -e tmux -S "$socket" attach -t "$session" &
-    return 1
-  fi
-  tmux_cmd switch-client -c "$(awk '{print $3}' <<<"$client")" -t "$session"
-  anchor="$(awk '{print $2}' <<<"$client")"
+  # A client can detach or its window close since the ranking, so each failure moves to the next.
+  while IFS=$'\x1f' read -r on_session special current activity tty term_pid address kitty_id title; do
+    [[ -n "$tty" ]] || continue
+    tmux_cmd switch-client -c "$tty" -t "$session_id" || continue
+    [[ -n "$windows" ]] || return 0
+    switched=""
+    ((on_session)) || switched=1
+    focus_window "$term_pid" "$address" "$kitty_id" "$title" "$switched" && return 0
+  done <<<"$candidates"
+
+  kitty -e tmux -S "$socket" attach -t "$session_id" &
+  return 1
 }
 
-focus_window() {
-  local pids term_pid kitty_sock win_json win_id title address
-  pids="$(ancestors "$anchor" | jq -s .)"
-  term_pid="$(hyprctl clients -j | jq -r --argjson p "$pids" '[.[].pid | select(IN($p[]))][0] // empty')"
-  [[ -z "$term_pid" ]] && return 1
-
-  kitty_sock="${XDG_RUNTIME_DIR:-/tmp}/kitty-$term_pid"
-  if [[ -S "$kitty_sock" ]]; then
-    win_json="$(kitten @ --to "unix:$kitty_sock" ls | jq -c --argjson p "$pids" '
-      [.[].tabs[].windows[]
-       | select((.pid | IN($p[])) or any(.foreground_processes[]; .pid | IN($p[])))][0] // empty')"
-    if [[ -n "$win_json" ]]; then
-      win_id="$(jq -r .id <<<"$win_json")"
-      title="$(jq -r .title <<<"$win_json")"
-      kitten @ --to "unix:$kitty_sock" focus-window --match "id:$win_id"
-    fi
-  fi
-
-  address="$(hyprctl clients -j | jq -r --argjson pid "$term_pid" --arg title "${title:-}" --arg session "${session:-}" '
-    [.[] | select(.pid == $pid)] as $c
-    | ([$c[] | select(.title == $title)]
-       + [$c[] | select($session != "" and (.title | ascii_downcase | contains($session | ascii_downcase)))]
-       + $c)[0].address')"
-  # Lua-config Hyprland rejects the classic dispatcher syntax, and classic configs reject Lua.
-  hyprctl dispatch "hl.dsp.focus({ window = 'address:$address' })" >/dev/null 2>&1 ||
-    hyprctl dispatch focuswindow "address:$address" >/dev/null
+# Focus the terminal of an agent that runs outside tmux.
+focus_process() {
+  local found term_pid address kitty_id title
+  found="$(locate_window "$1" "$(hyprctl clients -j)")" || return 1
+  IFS=$'\x1f' read -r term_pid address kitty_id title <<<"$found"
+  focus_window "$term_pid" "$address" "$kitty_id" "$title"
 }
 
 focus_nvim() {
@@ -119,11 +211,11 @@ jump() {
     printf '{"session_id":"%s"}' "$id" | AGENT_PID="$agent_pid" "$ROOT/bin/keeptabs-hook" idle "${agent:-claude}"
   fi
 
-  anchor="$agent_pid"
   if [[ -n "$pane" ]]; then
     focus_tmux || return 0
+  else
+    focus_process "$agent_pid"
   fi
-  focus_window
   focus_nvim
 }
 

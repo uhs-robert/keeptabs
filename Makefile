@@ -25,5 +25,6 @@ check:
 
 test:
 	test/keeptabs-hook.test.sh
+	test/keeptabs-pick.test.sh
 	test/keeptabs-tmux.test.sh
 	test/keeptabs-tmux-next.test.sh
