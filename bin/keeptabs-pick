@@ -63,12 +63,12 @@ kitty_title() {
     jq -r --argjson id "$2" 'first(.[].tabs[].windows[] | select(.id == $id) | .title)'
 }
 
-# Pick an address for terminal $1 when locate_window could not: kitty window $2 had OS window title $3,
-# and $4 is set if a tmux client in it was just switched.
+# Pick an address for terminal $1 when locate_window could not: kitty window $2 had OS window title $3.
 settled_address() {
-  local term_pid="$1" kitty_id="$2" old_title="$3" switched="$4" title="$3" windows try tries=0
-  # The switch retitles the window a moment later, and only the new title sets it apart from its twin.
-  [[ -n "$kitty_id" && -n "$switched" ]] && tries=10
+  local term_pid="$1" kitty_id="$2" old_title="$3" title="$3" windows try tries=0
+  # tmux and kitty retitle the window a moment after a switch, a window selection or a tab change,
+  # and only the new title sets it apart from its twin.
+  [[ -n "$kitty_id" ]] && tries=10
   for ((try = 0; ; try++)); do
     [[ -n "$kitty_id" ]] && title="$(kitty_title "$term_pid" "$kitty_id")"
     windows="$(hyprctl clients -j)"
@@ -95,10 +95,10 @@ focus_address() {
 
 # Focus what locate_window found: the kitty tab and split, then the Hyprland window.
 focus_window() {
-  local term_pid="$1" address="$2" kitty_id="$3" title="$4" switched="${5:-}"
+  local term_pid="$1" address="$2" kitty_id="$3" title="$4"
   [[ -z "$kitty_id" ]] ||
     kitten @ --to "unix:${XDG_RUNTIME_DIR:-/tmp}/kitty-$term_pid" focus-window --match "id:$kitty_id"
-  [[ -n "$address" ]] || address="$(settled_address "$term_pid" "$kitty_id" "$title" "$switched")"
+  [[ -n "$address" ]] || address="$(settled_address "$term_pid" "$kitty_id" "$title")"
   [[ -n "$address" ]] && focus_address "$address"
 }
 
@@ -130,7 +130,7 @@ rank_clients() {
 # Show the agent's pane in an open terminal and focus it. Fails after opening a new one instead.
 focus_tmux() {
   local session_id windows workspace candidates
-  local on_session special current activity tty term_pid address kitty_id title switched
+  local on_session special current activity tty term_pid address kitty_id title
   # The id names exactly one session, where a name given to -t also matches as a prefix.
   read -r session_id session < <(tmux_cmd display -p -t "$pane" '#{session_id} #{session_name}')
   [[ -n "$session_id" ]] || {
@@ -145,14 +145,14 @@ focus_tmux() {
   tmux_cmd select-window -t "$pane"
   tmux_cmd select-pane -t "$pane"
 
-  # A client can detach or its window close since the ranking, so each failure moves to the next.
+  # A client can detach since the ranking, so a failed switch moves to the next. Once one has switched,
+  # no other is moved: if its window cannot be focused, a new terminal opens.
   while IFS=$'\x1f' read -r on_session special current activity tty term_pid address kitty_id title; do
     [[ -n "$tty" ]] || continue
     tmux_cmd switch-client -c "$tty" -t "$session_id" || continue
     [[ -n "$windows" ]] || return 0
-    switched=""
-    ((on_session)) || switched=1
-    focus_window "$term_pid" "$address" "$kitty_id" "$title" "$switched" && return 0
+    focus_window "$term_pid" "$address" "$kitty_id" "$title" && return 0
+    break
   done <<<"$candidates"
 
   kitty -e tmux -S "$socket" attach -t "$session_id" &
