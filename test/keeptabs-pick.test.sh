@@ -23,7 +23,6 @@ list-clients) cat "$STUB/clients" ;;
 switch-client)
   grep -qxF "$3" "$STUB/detached" 2>/dev/null && exit 1
   echo "switch $3 $5" >>"$STUB/log"
-  [[ ! -f "$STUB/retitled" ]] || cp "$STUB/retitled" "$STUB/windows"
   ;;
 esac
 STUBEOF
@@ -31,7 +30,13 @@ cat >"$XDG_RUNTIME_DIR/bin/hyprctl" <<'STUBEOF'
 #!/usr/bin/env bash
 [[ ! -f "$STUB/no_hyprland" ]] || exit 1
 case "$1" in
-clients) cat "$STUB/windows" ;;
+clients)
+  if [[ -f "$STUB/retitled" ]] && grep -q '^switch ' "$STUB/log"; then
+    echo >>"$STUB/reads"
+    (($(wc -l <"$STUB/reads") < 3)) || mv "$STUB/retitled" "$STUB/windows"
+  fi
+  cat "$STUB/windows"
+  ;;
 activeworkspace) echo '{"id":1}' ;;
 dispatch)
   address="$*"
@@ -47,7 +52,7 @@ STUBEOF
 cat >"$XDG_RUNTIME_DIR/bin/kitten" <<'STUBEOF'
 #!/usr/bin/env bash
 case "$4" in
-ls) if grep -q '^switch ' "$STUB/log" && [[ -f "$STUB/kitty_after" ]]; then cat "$STUB/kitty_after"; else cat "$STUB/kitty"; fi ;;
+ls) if [[ -f "$STUB/kitty_after" && ! -f "$STUB/retitled" ]]; then cat "$STUB/kitty_after"; else cat "$STUB/kitty"; fi ;;
 focus-window) echo "kitten $6" >>"$STUB/log" ;;
 esac
 STUBEOF
@@ -98,7 +103,7 @@ window() {
     "$STUB/windows" >"$STUB/windows.new"
   mv "$STUB/windows.new" "$STUB/windows"
 }
-run() { PATH="$XDG_RUNTIME_DIR/bin:$PATH" "$root/bin/keeptabs-pick" --focus x; }
+run() { PATH="$XDG_RUNTIME_DIR/bin:$PATH" "$root/bin/keeptabs-pick" --focus "${1:-x}"; }
 # The log once the backgrounded kitty stub has had time to write.
 log() {
   local _
@@ -182,7 +187,17 @@ client 10 "${child[a0]}" '$2' /dev/a
 client 99 "${child[b0]}" '$2' /dev/b
 echo 0xb >"$STUB/closed"
 run
-check "a closed window falls through to the next" 'switch /dev/b $1;switch /dev/a $1;focus 0xa' "$(log)"
+check "a closed window opens a terminal instead of moving a second client" \
+  'switch /dev/b $1;'"$launched" "$(log)"
+
+reset
+printf '{"id":"y","state":"waiting","since":1,"pid":%s,"comm":"sleep"}\n' "${child[b0]}" \
+  >"$XDG_RUNTIME_DIR/keeptabs/y.json"
+window "${term[a]}" 0xa
+window "${term[b]}" 0xb
+run y
+check "an agent outside tmux has its terminal focused" 'focus 0xb' "$(log)"
+rm "$XDG_RUNTIME_DIR/keeptabs/y.json"
 
 reset
 touch "$STUB/no_hyprland"
@@ -229,6 +244,30 @@ if command -v python3 >/dev/null; then
   run
   check "twin titles are told apart once the switch retitles one" \
     'switch /dev/two $1;kitten id:2;focus 0x2' "$(log)"
+
+  reset
+  os_windows same same >"$STUB/kitty"
+  os_windows same new >"$STUB/kitty_after"
+  window "${term[multi]}" 0x1 2 2 same
+  window "${term[multi]}" 0x2 2 2 same
+  jq -c '.[1].title = "new"' "$STUB/windows" >"$STUB/retitled"
+  client 10 "${child[multi0]}" '$1' /dev/one
+  client 99 "${child[multi1]}" '$1' /dev/two
+  run
+  check "a twin already on the session is waited for too" \
+    'switch /dev/two $1;kitten id:2;focus 0x2' "$(log)"
+
+  reset
+  os_windows mine other | jq -c --argjson pid "$agent" '.[0].tabs |= [
+    (.[0] | .is_active = false),
+    {is_active: true, windows: [{id: 3, pid: $pid, title: "front", is_active: true, foreground_processes: []}]}]' \
+    >"$STUB/kitty"
+  window "${term[multi]}" 0x1 2 2 other
+  window "${term[multi]}" 0x2 2 2 front
+  client 99 "${child[multi0]}" '$2' /dev/one
+  run
+  check "a client behind another tab is found by the OS window's title" \
+    'switch /dev/one $1;kitten id:1;focus 0x2' "$(log)"
 else
   echo "skip two OS window tests: python3 not installed"
 fi
